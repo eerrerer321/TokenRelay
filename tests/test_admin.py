@@ -13,6 +13,7 @@ from app.db import utcnow
 from app.models import UsageLog
 from app.config_edit import add_section, remove_section, set_values
 from app.main import create_app
+from app.serve import _public_app
 from tests.conftest import INVITE, RECEIVE, USDT, USDC, auth
 from tests.fakes import UPSTREAM_SECRET, FakeChain, FakeUpstream
 
@@ -108,6 +109,18 @@ async def test_admin_is_invisible_from_anywhere_but_this_computer(ah, client, ba
         r = await other.put("/admin/api/models/gpt-test", json={"values": {"input_price": "0"}},
                             headers={**headers, **ADMIN})
         assert r.status_code == 404
+    assert "input_price = 1" in ah.text()
+
+
+async def test_public_entrypoint_blocks_admin_even_with_local_host(ah):
+    async with await remote_client(_public_app(ah.app), base_url="http://localhost:8001") as public:
+        for path in ("/admin", "/admin/", "/admin/admin.js", "/admin/api/users", "/%61dmin/api/users"):
+            assert (await public.get(path)).status_code == 404, path
+        r = await public.put("/admin/api/models/gpt-test", json={"values": {"input_price": "0"}}, headers=ADMIN)
+        assert r.status_code == 404
+        assert (await public.get("/")).status_code == 200
+        assert (await public.get("/v1/models")).status_code == 401
+    assert (await ah.client.get("/admin")).status_code == 200
     assert "input_price = 1" in ah.text()
 
 

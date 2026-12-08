@@ -1,9 +1,9 @@
 """正式啟動：python -m app.serve（設定讀自 config.ini 的 [server] 區段）
 
 同一個程式開兩個入口，共用同一份狀態（同時請求數、登入失敗次數、掃鏈程式都只有一份）：
-- 對外：HTTPS，用 win-acme 申請的憑證（預設 0.0.0.0:443）
+- 對外：HTTPS，用 win-acme 申請的憑證（預設 0.0.0.0:443）；或用 --public-proxy-port 開本機代理入口
 - 對內：http://127.0.0.1:8000，只有這台電腦連得到，給你開後台（/admin）用
-  （後台本身也會檢查是不是本機；這個入口是讓你不用拿網域憑證連 localhost 而跳出警告）
+  （公開入口不提供 /admin；後台本身仍會檢查是不是本機）
 
 win-acme 續簽時會覆蓋憑證檔：這裡定期檢查檔案有沒有變，變了就換上新憑證，不用重啟伺服器。
 開發時繼續用 uvicorn app.main:create_app --factory 就好（不用憑證）。
@@ -16,6 +16,8 @@ import ssl
 from pathlib import Path
 
 import uvicorn
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config import CONFIG_PATH, ConfigError, load_settings
 from app.main import create_app
@@ -45,16 +47,32 @@ async def watch_certificate(context: ssl.SSLContext, certfile: str, keyfile: str
 
 
 def _config(app, host: str, port: int, *, lifespan: str, **ssl_files) -> uvicorn.Config:
-    # proxy_headers=False：前面沒有反向代理，連線來源就是真實 IP，不相信任何人送來的 X-Forwarded-For
+    # 不直接把呼叫者送來的 X-Forwarded-For 當成連線來源。
     return uvicorn.Config(app, host=host, port=port, lifespan=lifespan, proxy_headers=False, server_header=False,
                           **ssl_files)
 
 
-async def serve(cert_check_seconds: float) -> None:
+def _public_app(app: ASGIApp) -> ASGIApp:
+    async def public_app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = scope["path"]
+            if path == "/admin" or path.startswith("/admin/"):
+                await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
+                return
+        await app(scope, receive, send)
+
+    return public_app
+
+
+async def serve(cert_check_seconds: float, public_proxy_port: int | None = None) -> None:
     settings = load_settings(CONFIG_PATH)
+    if public_proxy_port is not None and (
+        not 1 <= public_proxy_port <= 65535 or public_proxy_port == settings.server_local_port
+    ):
+        raise ConfigError("--public-proxy-port 必須是 1～65535，且不可與本機後台埠相同")
     app = create_app(settings, config_path=CONFIG_PATH)
 
-    # 本機入口負責啟動／關閉（資料庫、掃鏈程式）；HTTPS 入口只是多一個門
+    # 本機入口負責啟動／關閉資料庫和掃鏈程式；公開入口共用同一個 app。
     local = uvicorn.Server(_config(app, "127.0.0.1", settings.server_local_port, lifespan="on"))
     local_task = asyncio.create_task(local.serve())
     while not local.started:
@@ -64,29 +82,36 @@ async def serve(cert_check_seconds: float) -> None:
         await asyncio.sleep(0.1)
     log.info("後台：http://localhost:%s/admin（只有這台電腦能開）", settings.server_local_port)
 
-    if not settings.server_https_port:
+    if public_proxy_port is None and not settings.server_https_port:
         log.warning("[server] https_port = 0：沒有開對外的 HTTPS 入口")
         await local_task
         return
 
-    for name, path in (("ssl_certfile", settings.server_ssl_certfile), ("ssl_keyfile", settings.server_ssl_keyfile)):
-        if not path or not Path(path).is_file():
-            raise ConfigError(f"[server] {name} 找不到檔案：{path or '（沒填）'}。win-acme 申請好憑證後填進來，"
-                              "或把 https_port 設成 0 先只開本機入口")
-    https_config = _config(app, settings.server_host, settings.server_https_port, lifespan="off",
-                           ssl_certfile=settings.server_ssl_certfile, ssl_keyfile=settings.server_ssl_keyfile)
-    https_config.load()  # 先載入，才拿得到 SSLContext 做續簽後的重新載入
-    https = uvicorn.Server(https_config)
-    https_task = asyncio.create_task(https.serve())
-    watcher = asyncio.create_task(watch_certificate(
-        https_config.ssl, settings.server_ssl_certfile, settings.server_ssl_keyfile, cert_check_seconds))
+    public_app = _public_app(app)
+    watcher = None
+    if public_proxy_port is not None:
+        public_config = _config(public_app, "127.0.0.1", public_proxy_port, lifespan="off")
+    else:
+        certfile, keyfile = settings.server_ssl_certfile, settings.server_ssl_keyfile
+        for name, path in (("ssl_certfile", certfile), ("ssl_keyfile", keyfile)):
+            if not path or not Path(path).is_file():
+                raise ConfigError(f"[server] {name} 找不到檔案：{path or '（沒填）'}。win-acme 申請好憑證後填進來，"
+                                  "或把 https_port 設成 0 先只開本機入口")
+        public_config = _config(public_app, settings.server_host, settings.server_https_port, lifespan="off",
+                                ssl_certfile=certfile, ssl_keyfile=keyfile)
+        public_config.load()  # 先載入，才拿得到 SSLContext 做續簽後的重新載入
+        watcher = asyncio.create_task(watch_certificate(public_config.ssl, certfile, keyfile, cert_check_seconds))
+
+    public = uvicorn.Server(public_config)
+    public_task = asyncio.create_task(public.serve())
     try:
-        await asyncio.wait({local_task, https_task}, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait({local_task, public_task}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         # 先關對外入口，再關本機入口（它會收掉資料庫連線和掃鏈程式）
-        watcher.cancel()
-        https.should_exit = True
-        await asyncio.gather(https_task, return_exceptions=True)
+        if watcher is not None:
+            watcher.cancel()
+        public.should_exit = True
+        await asyncio.gather(public_task, return_exceptions=True)
         local.should_exit = True
         await asyncio.gather(local_task, return_exceptions=True)
 
@@ -94,9 +119,11 @@ async def serve(cert_check_seconds: float) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="正式啟動轉發站（HTTPS + 本機後台）")
     parser.add_argument("--cert-check-seconds", type=float, default=3600, help="多久檢查一次憑證檔有沒有更新")
+    parser.add_argument("--public-proxy-port", type=int,
+                        help="公開代理用的本機埠（擋掉 /admin，取代直接對外的 HTTPS 入口）")
     args = parser.parse_args()
     try:
-        asyncio.run(serve(args.cert_check_seconds))
+        asyncio.run(serve(args.cert_check_seconds, args.public_proxy_port))
     except ConfigError as exc:
         raise SystemExit(f"設定檔錯誤：{exc}") from None
     except KeyboardInterrupt:

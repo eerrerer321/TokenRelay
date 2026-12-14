@@ -16,6 +16,7 @@ import ssl
 from pathlib import Path
 
 import uvicorn
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -64,6 +65,16 @@ def _public_app(app: ASGIApp) -> ASGIApp:
     return public_app
 
 
+def _proxy_app(app: ASGIApp) -> ASGIApp:
+    """代理入口：所有連線都來自本機的通道程式（例如 Tailscale Funnel），來源 IP 一律是 127.0.0.1。
+
+    改讀通道附上的 X-Forwarded-For，登入失敗次數才會按客戶各自的 IP 計算，不會一個人打錯全站被鎖。
+    只相信 127.0.0.1 送來的標頭，而且從最右邊（通道自己加的）往左取第一個不是 127.0.0.1 的位址，
+    客戶自己偽造的 X-Forwarded-For 會排在左邊，不會被採用。這個入口只綁 127.0.0.1，外面連不進來。
+    """
+    return ProxyHeadersMiddleware(_public_app(app), trusted_hosts="127.0.0.1")
+
+
 async def serve(cert_check_seconds: float, public_proxy_port: int | None = None) -> None:
     settings = load_settings(CONFIG_PATH)
     if public_proxy_port is not None and (
@@ -87,17 +98,16 @@ async def serve(cert_check_seconds: float, public_proxy_port: int | None = None)
         await local_task
         return
 
-    public_app = _public_app(app)
     watcher = None
     if public_proxy_port is not None:
-        public_config = _config(public_app, "127.0.0.1", public_proxy_port, lifespan="off")
+        public_config = _config(_proxy_app(app), "127.0.0.1", public_proxy_port, lifespan="off")
     else:
         certfile, keyfile = settings.server_ssl_certfile, settings.server_ssl_keyfile
         for name, path in (("ssl_certfile", certfile), ("ssl_keyfile", keyfile)):
             if not path or not Path(path).is_file():
                 raise ConfigError(f"[server] {name} 找不到檔案：{path or '（沒填）'}。win-acme 申請好憑證後填進來，"
                                   "或把 https_port 設成 0 先只開本機入口")
-        public_config = _config(public_app, settings.server_host, settings.server_https_port, lifespan="off",
+        public_config = _config(_public_app(app), settings.server_host, settings.server_https_port, lifespan="off",
                                 ssl_certfile=certfile, ssl_keyfile=keyfile)
         public_config.load()  # 先載入，才拿得到 SSLContext 做續簽後的重新載入
         watcher = asyncio.create_task(watch_certificate(public_config.ssl, certfile, keyfile, cert_check_seconds))

@@ -57,14 +57,14 @@ async def test_model_prices_require_login_and_hide_upstream(h):
         # 圖片模型只有每張價格，其他價格欄位是 null（網頁顯示「—」）
         {"name": "painter", "kind": "image", "input_price_usd": None, "cached_input_price_usd": None,
          "output_price_usd": None, "image_price_usd": "0.040000", "max_output_tokens": 100,
-         "accepts_images": False},
+         "accepts_images": False, "responses": False, "messages": False},
         {"name": "text-only", "kind": "chat", "input_price_usd": "0.300000", "cached_input_price_usd": "0.030000",
          "output_price_usd": "1.200000", "image_price_usd": None, "max_output_tokens": 8192,
-         "accepts_images": False},
+         "accepts_images": False, "responses": True, "messages": True},
         # 沒設定快取價 → 顯示跟輸入價一樣（快取不打折）
         {"name": "vision", "kind": "chat", "input_price_usd": "1.000000", "cached_input_price_usd": "1.000000",
          "output_price_usd": "2.000000", "image_price_usd": None, "max_output_tokens": 100,
-         "accepts_images": True},
+         "accepts_images": True, "responses": True, "messages": True},
     ]
     # 上游的 key、網址、真實模型名稱都不能出現在給使用者看的資料裡
     for secret in (UPSTREAM_SECRET, "http://upstream", "up-text-only", "fake"):

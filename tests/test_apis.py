@@ -159,6 +159,11 @@ async def test_responses_rejects_risky_features(h):
         {"input": [{"type": "shell_call_output", "call_id": "c1",
                     "output": [{"stdout": "", "outcome": {"type": "exit", "exit_code": 0, "x": 1}}]}]},
         {"input": [{"type": "shell_call_output", "call_id": "c1", "output": "not-a-list"}]},
+        # namespace 只是把工具包成一組：裡面藏上游代執行的工具、再包一層、少了 tools 都不行
+        {"tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "web_search"}]}]},
+        {"tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "namespace", "name": "in", "tools": []}]}]},
+        {"tools": [{"type": "namespace", "name": "ns"}]},
+        {"tools": [{"type": "namespace", "name": "ns", "tools": [], "server_url": "https://mcp.example"}]},
     ]
     for extra in cases:
         r = await post(h, "/v1/responses", key, {"model": "gpt-test", "input": "hi", **extra})
@@ -187,14 +192,26 @@ async def test_responses_accepts_local_shell_tool_of_new_codex(h):
     assert sent["input"][2]["output"][0]["stdout"] == "a.txt\n"
 
 
+async def test_responses_accepts_tool_namespace_of_new_codex(h):
+    """新版 Codex 把子代理工具包成 namespace（工具在使用者電腦上跑）：照原樣轉送。"""
+    key = await setup_user(h)
+    spawn = {"type": "function", "name": "spawn_agent", "description": "d", "strict": False,
+             "parameters": {"type": "object", "properties": {}}}
+    tools = [{"type": "namespace", "name": "multi_agent_v1", "description": "sub-agents", "tools": [spawn]}]
+    r = await post(h, "/v1/responses", key, {"model": "gpt-test", "input": "hi", "tools": tools})
+    assert r.status_code == 200, r.text
+    assert h.upstream.requests[-1]["body"]["tools"] == tools
+
+
 async def test_responses_strips_fields_tools_send_by_default(h):
     """Codex 預設會送、但站方不轉送的欄位：拿掉後照常轉發，不回錯誤。"""
     key = await setup_user(h)
     r = await post(h, "/v1/responses", key, {"model": "gpt-test", "input": "hi", "prompt_cache_retention": "24h",
-                                             "service_tier": "auto"})
+                                             "service_tier": "auto",
+                                             "client_metadata": {"x-codex-installation-id": "abc"}})
     assert r.status_code == 200, r.text
     sent = h.upstream.requests[-1]["body"]
-    assert "prompt_cache_retention" not in sent and "service_tier" not in sent
+    assert "prompt_cache_retention" not in sent and "service_tier" not in sent and "client_metadata" not in sent
 
 
 async def test_responses_counts_images_in_hold(h):

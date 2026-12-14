@@ -94,22 +94,39 @@ python -m app.cli credit --email 你的email --usd 5 --note 測試
 
 站方不做格式轉換：上游原生支援哪種格式，才開放那種 API。語音轉文字（`/v1/audio/transcriptions`）**還沒做**。
 
-**Claude Code**（PowerShell，網址換成你的站）：
+客戶登入網站後，「工具設定」頁有填好網址和模型、可以直接複製的 Codex 與 Claude Code 設定，下面是同樣的內容與站方的處理方式。
+2026-12-09 用 Codex CLI 0.174 和 Claude Code 2.1.337 實際連本機測試站確認過：請求都能通過站方檢查、送到上游（上游回應的部分要等接上真的上游再測）。
 
-```powershell
-$env:ANTHROPIC_BASE_URL = "https://relay.example.com"; $env:ANTHROPIC_API_KEY = "sk-你的key"; $env:ANTHROPIC_MODEL = "deepseek-chat"; $env:ANTHROPIC_SMALL_FAST_MODEL = "deepseek-chat"; claude
+**Claude Code**：`~/.claude/settings.json`（Windows：`%USERPROFILE%\.claude\settings.json`）加上 `env`：
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://relay.example.com",
+    "ANTHROPIC_AUTH_TOKEN": "sk-你的key",
+    "ANTHROPIC_MODEL": "deepseek-chat",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-chat",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-chat",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-chat",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-chat",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "ENABLE_TOOL_SEARCH": "false"
+  }
+}
 ```
 
-- Claude Code 會自己在後面接 `/v1/messages`，所以網址**不要**加 `/v1`。
-- 背景的小任務也會用一個模型，`ANTHROPIC_SMALL_FAST_MODEL` 一樣要設成站方有開放的模型，不然那些請求會收到「模型不存在」。
-- `cache_control`、`context_management`、`service_tier: "auto"` 會被站方拿掉（前者避免上游收「寫入快取」的較高費用，後者要 beta 標頭才能用）；`anthropic-beta` 標頭不轉送；上游代執行的工具（web search、code execution）、PDF 文件、`speed: "fast"`（兩倍價）會被拒絕。
-- 站方沒有 `/v1/messages/count_tokens`，Claude Code 打到時會收到 404（不收費）。
+- Claude Code 會自己在後面接 `/v1/messages`，所以網址**不要**加 `/v1`。`ANTHROPIC_AUTH_TOKEN` 送 `Authorization: Bearer`，不會像 `ANTHROPIC_API_KEY` 那樣第一次執行要先確認。
+- 背景小任務、子代理會用 haiku／sonnet 等別名，全部指到站方有開放的模型，不然那些請求會收到「模型不存在」。
+- `ENABLE_TOOL_SEARCH=false`：Claude Code 的「工具搜尋」會在工具定義加 `defer_loading`，站方不放行；被拒三次後它才改送完整工具清單。關掉就一開始送完整清單。
+- `cache_control`、`context_management`、`service_tier: "auto"` 會被站方拿掉（前者避免上游收「寫入快取」的較高費用，後者要 beta 標頭才能用）；`anthropic-beta` 標頭不轉送；上游代執行的工具（web search、code execution）、PDF 文件、`speed: "fast"`（兩倍價）會被拒絕，所以 Claude Code 內建的 WebSearch 不能用。
+- 站方沒有 `/v1/messages/count_tokens`，Claude Code 打到時會收到 404（不收費），它會改用字數估算。
 
-**Codex CLI**：在 `~/.codex/config.toml` 加一個 provider（格式以 Codex 官方文件為準）：
+**Codex CLI**：`~/.codex/config.toml`（Windows：`%USERPROFILE%\.codex\config.toml`），key 放在環境變數 `RELAY_API_KEY`：
 
 ```toml
-model = "gpt-test"
+model = "deepseek-chat"
 model_provider = "relay"
+web_search = "disabled"
 
 [model_providers.relay]
 name = "AI 模型轉發站"
@@ -118,7 +135,10 @@ env_key = "RELAY_API_KEY"
 wire_api = "responses"
 ```
 
-key 放在環境變數 `RELAY_API_KEY`。Codex 的 web search 這類由上游代執行的工具會被拒絕；`store` 一律被改成 false，`previous_response_id` 不支援（Codex 預設就不用它）；`prompt_cache_retention` 會被拿掉。新版 Codex 的 `shell` 工具有開放，但只限 `environment` 是 `{"type": "local"}`（指令在使用者電腦上跑）；在上游容器裡跑的 `container_auto`／`container_reference` 會另外計費，一律拒絕。`apply_patch` 這類其他內建工具還沒開放：遇到「不支援的工具類型」錯誤時，錯誤訊息會寫出是哪一種。
+- `web_search = "disabled"`：Codex 的 web search 是上游代執行的工具，站方會拒絕。
+- `store` 一律被改成 false，`previous_response_id` 不支援（Codex 預設就不用它）；`prompt_cache_retention` 和 `client_metadata`（Codex 附上的用戶端識別資訊）會被拿掉，不轉給上游。
+- 新版 Codex 的 `shell` 工具有開放，但只限 `environment` 是 `{"type": "local"}`（指令在使用者電腦上跑）；在上游容器裡跑的 `container_auto`／`container_reference` 會另外計費，一律拒絕。子代理工具包在 `namespace` 裡，裡面的工具照同一份白名單檢查。
+- `apply_patch` 這類其他內建工具還沒開放：遇到「不支援的工具類型」錯誤時，錯誤訊息會寫出是哪一種。
 
 ## 改用 PostgreSQL
 
@@ -168,7 +188,10 @@ python -m app.cli assign-transfer --id 轉帳編號 --email 使用者email
   opencode Go 額度內的請求另外列出用掉多少方案額度。這是新增的資料表欄位，**舊的資料庫要刪掉重建**（專案沒有 migration 工具，見攻防清單 P）
 - 模型與價格：開關模型、改售價和快取價、記錄進價並一鍵「售價 = 進價 × 倍數」、從上游載入模型清單（OpenRouter 會附進價）。
   存檔會直接改寫 `config.ini` 的那幾行（註解不動，舊版存成 `config.ini.bak`），不用重啟
-- 使用者：產生重設密碼連結（朋友忘記密碼時私訊給他）、手動調整餘額
+- 使用者：產生重設密碼連結（客戶收不到重設信、或沒設 `[smtp]` 時私訊給他）、手動調整餘額
+
+有設 `[smtp]` 的話，客戶可以在登入頁按「忘記密碼？」自己收信重設。
+`[site] daily_upstream_limit_usd` 可以設每天付給上游的錢的上限，到了就暫停接新請求（回 503），台灣時間 00:00 恢復。
 
 其他功能用指令：
 

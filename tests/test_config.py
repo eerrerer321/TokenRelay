@@ -144,3 +144,32 @@ def test_missing_file_says_how_to_create_it(tmp_path):
 def test_non_utf8_file_is_reported(tmp_path):
     with pytest.raises(ConfigError, match="UTF-8"):
         load_settings(write(tmp_path, "[site]\ninvite_code = 中文\n", "big5"))
+
+
+SMTP = "[smtp]\nhost = smtp.example.com\nusername = relay\npassword = app-password\nfrom_address = relay@example.com\n"
+
+
+def test_daily_limit_and_smtp_are_read(tmp_path):
+    settings = load_settings(write(tmp_path, VALID))
+    assert settings.daily_upstream_limit_micro is None and not settings.mail_enabled  # 沒填 = 不限制、不寄信
+    settings = load_settings(write(tmp_path, "[site]\ndaily_upstream_limit_usd = 2.5\n"
+                                             "public_url = https://relay.example.com\n" + SMTP + VALID))
+    assert settings.daily_upstream_limit_micro == 2_500_000
+    assert settings.mail_enabled
+    assert (settings.smtp_host, settings.smtp_port, settings.smtp_security, settings.smtp_from) == (
+        "smtp.example.com", 465, "ssl", "relay@example.com")
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("[site]\ndaily_upstream_limit_usd = 0\n", "[site] daily_upstream_limit_usd：必須大於 0"),
+    ("[site]\ndaily_upstream_limit_usd = abc\n", "[site] daily_upstream_limit_usd：不是數字"),
+    ("[site]\ndaily_upstream_limit_usd = 0.0000001\n", "[site] daily_upstream_limit_usd：最多 6 位小數"),
+    # 信裡的重設連結要有網址
+    (SMTP, "[site] public_url：開了寄信就要填網站網址"),
+    ("[site]\npublic_url = https://r.example\n[smtp]\nhost = smtp.example.com\n", "[smtp] from_address："),
+    ("[site]\npublic_url = https://r.example\n" + SMTP + "security = tls\n", "[smtp] security：只能是"),
+], ids=["zero-limit", "text-limit", "too-precise", "no-public-url", "no-from", "bad-security"])
+def test_daily_limit_and_smtp_mistakes_are_reported(tmp_path, text, expected):
+    with pytest.raises(ConfigError) as exc:
+        load_settings(write(tmp_path, text + VALID))
+    assert expected in str(exc.value)

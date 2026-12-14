@@ -199,6 +199,25 @@ $("tab-register").addEventListener("submit", (event) => {
   });
 });
 
+$("forgot-toggle").addEventListener("click", () => {
+  $("forgot-card").classList.toggle("d-none");
+  $("forgot-email").value = $("login-email").value;
+});
+
+$("forgot-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  guarded(async () => {
+    await api("/api/password-forgot", { method: "POST", body: { email: form.email.value } });
+    form.reset();
+    $("forgot-card").classList.add("d-none");
+    clearAlerts();
+    // 不管這個 email 有沒有註冊，都顯示一樣的訊息（伺服器也一樣），避免被拿來查誰註冊過
+    showAlert("如果這個 email 有註冊，重設密碼的信已經寄出。請在 30 分鐘內打開信裡的連結；"
+      + "收件匣找不到的話，也看看垃圾信件匣。", "info");
+  });
+});
+
 $("logout-btn").addEventListener("click", () => {
   guarded(async () => {
     try { await api("/api/logout", { method: "POST" }); } finally {
@@ -259,6 +278,72 @@ async function loadModels() {
     );
   }));
 }
+
+// ---------------------------------------------------------------- 工具設定（Codex、Claude Code）
+
+let setupModels = [];
+
+function codexConfig(model) {
+  // TOML 的字串跟 JSON 字串寫法相容，直接用 JSON.stringify 處理引號
+  return [
+    `model = ${JSON.stringify(model)}`,
+    'model_provider = "relay"',
+    'web_search = "disabled"',
+    "",
+    "[model_providers.relay]",
+    'name = "AI 模型轉發站"',
+    `base_url = ${JSON.stringify(location.origin + "/v1")}`,
+    'env_key = "RELAY_API_KEY"',
+    'wire_api = "responses"',
+  ].join("\n");
+}
+
+function claudeConfig(model) {
+  return JSON.stringify({
+    env: {
+      ANTHROPIC_BASE_URL: location.origin, // Claude Code 會自己接 /v1/messages
+      ANTHROPIC_AUTH_TOKEN: "sk-你的key",
+      ANTHROPIC_MODEL: model,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: model,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: model,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+      CLAUDE_CODE_SUBAGENT_MODEL: model,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      // 「工具搜尋」要 Anthropic 官方的功能（defer_loading），本站會拒絕，Claude Code 被拒幾次才改送完整工具清單；
+      // 直接關掉就一開始送完整清單
+      ENABLE_TOOL_SEARCH: "false",
+    },
+  }, null, 2);
+}
+
+function renderSetup() {
+  const model = setupModels.find((m) => m.name === $("setup-model").value);
+  const name = model ? model.name : "模型名稱";
+  const tools = model ? [model.responses && "Codex", model.messages && "Claude Code"].filter(Boolean) : [];
+  $("setup-model-note").textContent = model
+    ? (tools.length ? `可以用在：${tools.join("、")}、其他 OpenAI 相容工具` : "只能用在其他 OpenAI 相容工具")
+    : "站長還沒開放對話模型";
+  $("setup-codex").textContent = codexConfig(name);
+  $("setup-claude").textContent = claudeConfig(name);
+  $("setup-codex-unsupported").classList.toggle("d-none", !model || model.responses);
+  $("setup-claude-unsupported").classList.toggle("d-none", !model || model.messages);
+  $("setup-base").textContent = location.origin + "/v1";
+  $("setup-model-name").textContent = name;
+}
+
+async function loadSetup() {
+  setupModels = (await api("/api/models")).filter((m) => m.kind === "chat");
+  const select = $("setup-model");
+  const previous = select.value;
+  select.replaceChildren(...setupModels.map((m) => el("option", { value: m.name }, m.name)));
+  // 預設選第一個兩種工具都能用的模型
+  const preferred = setupModels.find((m) => m.name === previous) || setupModels.find((m) => m.responses && m.messages)
+    || setupModels[0];
+  if (preferred) select.value = preferred.name;
+  renderSetup();
+}
+
+$("setup-model").addEventListener("change", renderSetup);
 
 // ---------------------------------------------------------------- 用量紀錄、帳本
 
@@ -459,6 +544,7 @@ const LOADERS = {
   overview: loadOverview,
   deposit: loadDeposit,
   keys: loadKeys,
+  setup: loadSetup,
   models: loadModels,
   usage: loadUsage,
   ledger: loadLedger,

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationIn
 from app.billing import usd_to_micro
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 CONFIG_PATH = Path("config.ini")
 
 
@@ -176,6 +177,16 @@ class Settings(BaseModel):
     # 同一個 email 或 IP，在 login_lock_minutes 分鐘內登入（或註冊）失敗幾次就暫停嘗試
     login_max_failures: int = Field(default=5, gt=0)
     login_lock_minutes: int = Field(default=15, gt=0)
+    # 每天（台灣時間 00:00 起算）上游總花費上限，超過就暫停接新請求；None = 不限制
+    daily_upstream_limit_micro: int | None = None
+
+    # ---- 寄信（忘記密碼）；smtp_host 留空 = 不寄信，忘記密碼只能找站長 ----
+    smtp_host: str = ""
+    smtp_port: int = Field(default=465, gt=0, le=65535)
+    smtp_security: Literal["ssl", "starttls"] = "ssl"  # ssl：465 埠一連線就加密；starttls：587 埠連上後才加密
+    smtp_username: str = ""
+    smtp_password: str = ""  # 寄信服務的密碼或應用程式密碼（機敏，不要外流）
+    smtp_from: str = ""  # 寄件人地址
 
     # ---- 正式啟動（python -m app.serve）----
     server_host: str = "0.0.0.0"  # 對外 HTTPS 綁在哪個網路介面；0.0.0.0 = 所有
@@ -203,6 +214,32 @@ class Settings(BaseModel):
     upstreams: dict[str, UpstreamConfig] = {}
     models: dict[str, ModelConfig] = {}
 
+    @field_validator("daily_upstream_limit_micro", mode="before")
+    @classmethod
+    def _parse_daily_limit(cls, value):
+        if isinstance(value, str):
+            value = usd_to_micro(value)
+        if value is not None and value <= 0:
+            raise ValueError("必須大於 0（不想限制就留空）")
+        return value
+
+    @field_validator("smtp_host", "smtp_username", "smtp_password", "smtp_from")
+    @classmethod
+    def _no_line_breaks(cls, value: str) -> str:
+        if "\r" in value or "\n" in value:
+            raise ValueError("不可包含換行")
+        return value
+
+    @model_validator(mode="after")
+    def _check_mail(self) -> "Settings":
+        if not self.smtp_host:
+            return self
+        if not EMAIL_RE.match(self.smtp_from):
+            raise ValueError("[smtp] from_address：開了寄信（host 有填）就要填寄件人地址")
+        if not self.public_url.startswith(("https://", "http://")):
+            raise ValueError("[site] public_url：開了寄信就要填網站網址（信裡的重設連結會用到），例如 https://relay.example.com")
+        return self
+
     @model_validator(mode="after")
     def _check_model_upstreams(self) -> "Settings":
         for model in self.models.values():
@@ -210,6 +247,10 @@ class Settings(BaseModel):
                 raise ValueError(f"模型 {model.name} 指定的上游 {model.upstream} 不存在"
                                  f"（要有一個 [upstream:{model.upstream}] 區段）")
         return self
+
+    @property
+    def mail_enabled(self) -> bool:
+        return bool(self.smtp_host)
 
     @property
     def chain_enabled(self) -> bool:
@@ -238,6 +279,15 @@ _SECTION_FIELDS = {
         "upstream_timeout_seconds": "upstream_timeout_seconds",
         "login_max_failures": "login_max_failures",
         "login_lock_minutes": "login_lock_minutes",
+        "daily_upstream_limit_usd": "daily_upstream_limit_micro",
+    },
+    "smtp": {
+        "host": "smtp_host",
+        "port": "smtp_port",
+        "security": "smtp_security",
+        "username": "smtp_username",
+        "password": "smtp_password",
+        "from_address": "smtp_from",
     },
     "server": {
         "host": "server_host",

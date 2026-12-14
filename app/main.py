@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,7 @@ from app.billing import ConcurrencyLimiter, settle_abandoned_holds
 from app.chain import ChainWatcher
 from app.config import CONFIG_PATH, Settings, load_settings
 from app.db import create_tables, make_engine, make_sessionmaker
+from app.mailer import smtp_send
 from app.security import WEB_SECURITY_HEADERS, LoginGuard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -62,6 +64,10 @@ def create_app(
             log.warning("上次關機時有 %s 筆請求還沒結算，已照預扣金額收費（狀態 abandoned）", abandoned)
         state.limiter = ConcurrencyLimiter(settings.max_concurrent_per_user)
         state.login_guard = LoginGuard(settings.login_max_failures, settings.login_lock_minutes * 60)
+        # 忘記密碼的申請次數（每次申請都算，不只失敗）；測試會把 send_mail 換成假的
+        state.forgot_email_guard = LoginGuard(accounts.FORGOT_PER_EMAIL, accounts.FORGOT_WINDOW_SECONDS)
+        state.forgot_ip_guard = LoginGuard(accounts.FORGOT_PER_IP, accounts.FORGOT_WINDOW_SECONDS)
+        state.send_mail = partial(smtp_send, settings)
         state.deposit_lock = asyncio.Lock()
         state.http = httpx.AsyncClient(
             transport=upstream_transport, timeout=httpx.Timeout(settings.upstream_timeout_seconds, connect=10)

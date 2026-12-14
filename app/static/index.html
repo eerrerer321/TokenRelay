@@ -23,6 +23,7 @@
         <li class="nav-item"><a class="nav-link" href="#overview">總覽</a></li>
         <li class="nav-item"><a class="nav-link" href="#deposit">儲值</a></li>
         <li class="nav-item"><a class="nav-link" href="#keys">API Key</a></li>
+        <li class="nav-item"><a class="nav-link" href="#setup">工具設定</a></li>
         <li class="nav-item"><a class="nav-link" href="#models">模型與價格</a></li>
         <li class="nav-item"><a class="nav-link" href="#usage">用量紀錄</a></li>
         <li class="nav-item"><a class="nav-link" href="#ledger">帳本</a></li>
@@ -70,7 +71,9 @@
                        autocomplete="current-password" required maxlength="128">
               </div>
               <button class="btn btn-primary w-100" type="submit">登入</button>
-              <div class="form-text text-center mt-2">忘記密碼？請私訊站長，取得重設密碼的連結</div>
+              <div class="text-center mt-2">
+                <button class="btn btn-link btn-sm" id="forgot-toggle" type="button">忘記密碼？</button>
+              </div>
             </form>
             <form class="tab-pane fade" id="tab-register" role="tabpanel">
               <div class="mb-3">
@@ -92,11 +95,22 @@
             </form>
           </div>
         </div>
+        <div class="card shadow-sm mt-3 d-none" id="forgot-card">
+          <form class="card-body" id="forgot-form">
+            <div class="mb-3">
+              <label class="form-label" for="forgot-email">註冊用的 Email</label>
+              <input class="form-control" id="forgot-email" name="email" type="email" autocomplete="username"
+                     required maxlength="254">
+              <div class="form-text">會寄一封重設密碼的信給你，信裡的連結 30 分鐘內有效。收不到的話請聯絡站長。</div>
+            </div>
+            <button class="btn btn-outline-primary w-100" type="submit">寄重設密碼的信</button>
+          </form>
+        </div>
       </div>
     </div>
   </section>
 
-  <!-- ============================================================ 重設密碼（站長給的連結） -->
+  <!-- ============================================================ 重設密碼（信裡或站長給的連結） -->
   <section data-view="reset" class="d-none">
     <div class="row justify-content-center">
       <div class="col-sm-10 col-md-7 col-lg-5">
@@ -150,6 +164,7 @@
               <li class="mt-1">API Key 填你在 <a href="#keys">API Key</a> 頁建立的 <code>sk-</code> 開頭的 key</li>
               <li class="mt-1">模型名稱從 <a href="#models">模型與價格</a> 頁挑</li>
             </ol>
+            <div class="small mt-2">用 Codex、Claude Code 寫程式？看 <a href="#setup">工具設定</a>，有可以直接複製的設定。</div>
           </div>
         </div>
       </div>
@@ -264,6 +279,79 @@
   </section>
 
   <!-- ============================================================ 模型與價格 -->
+  <section data-view="setup" class="d-none">
+    <h1 class="h4 mb-3">工具設定</h1>
+    <p>
+      下面的設定已經填好本站網址和你選的模型，複製貼上即可。<code>sk-你的key</code> 要換成你在
+      <a href="#keys">API Key</a> 頁建立的 key（key 只在建立時顯示一次，忘了就再建一把）。
+      工具會在<strong>你自己的電腦</strong>上執行指令、讀寫檔案，本站只轉送模型的回答，照 token 數收費。
+    </p>
+    <div class="row g-2 align-items-center mb-3">
+      <div class="col-auto"><label class="col-form-label" for="setup-model">模型</label></div>
+      <div class="col-auto"><select class="form-select" id="setup-model"></select></div>
+      <div class="col-auto small text-body-secondary" id="setup-model-note"></div>
+    </div>
+
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h5">Codex CLI</h2>
+        <div class="alert alert-warning small d-none" id="setup-codex-unsupported">這個模型不支援 Codex（上游沒有 Responses 格式），請換一個模型。</div>
+        <ol>
+          <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.codex\config.toml</code>，macOS／Linux 是 <code>~/.codex/config.toml</code>。</li>
+          <li class="mt-1">貼上下面這段。檔案裡原本就有 <code>model =</code> 這類開頭的設定的話，改成這裡的值；
+            <code>[model_providers.relay]</code> 那段放在檔案最後。
+            <div class="d-flex justify-content-end"><button class="btn btn-outline-secondary btn-sm py-0" type="button" data-copy-from="setup-codex">複製</button></div>
+            <pre class="bg-body-tertiary border rounded p-2 small mb-0" id="setup-codex"></pre>
+          </li>
+          <li class="mt-2">把 key 存成環境變數 <code>RELAY_API_KEY</code>，再<strong>重開終端機</strong>：
+            <div class="small mt-1">Windows（PowerShell）：</div>
+            <pre class="bg-body-tertiary border rounded p-2 small mb-1">setx RELAY_API_KEY "sk-你的key"</pre>
+            <div class="small">macOS／Linux：把這行加到 <code>~/.zshrc</code> 或 <code>~/.bashrc</code></div>
+            <pre class="bg-body-tertiary border rounded p-2 small mb-0">export RELAY_API_KEY="sk-你的key"</pre>
+          </li>
+          <li class="mt-2">在專案資料夾執行 <code>codex</code>，不用登入 ChatGPT。</li>
+        </ol>
+        <div class="small text-body-secondary">
+          <code>web_search = "disabled"</code>：本站不提供上游代為執行的網頁搜尋，關掉才不會出錯。
+        </div>
+      </div>
+    </div>
+
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h5">Claude Code</h2>
+        <div class="alert alert-warning small d-none" id="setup-claude-unsupported">這個模型不支援 Claude Code（上游沒有 Anthropic 格式），請換一個模型。</div>
+        <ol>
+          <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.claude\settings.json</code>，macOS／Linux 是 <code>~/.claude/settings.json</code>。</li>
+          <li class="mt-1">貼上下面這段，把 <code>sk-你的key</code> 換成你的 key。檔案裡原本就有其他設定的話，只把 <code>"env"</code> 這一段合併進去。
+            <div class="d-flex justify-content-end"><button class="btn btn-outline-secondary btn-sm py-0" type="button" data-copy-from="setup-claude">複製</button></div>
+            <pre class="bg-body-tertiary border rounded p-2 small mb-0" id="setup-claude"></pre>
+          </li>
+          <li class="mt-2">在專案資料夾執行 <code>claude</code>，不用登入 Anthropic 帳號。</li>
+        </ol>
+        <ul class="small text-body-secondary mb-0">
+          <li>Claude Code 平常會把背景小工作交給 haiku、sonnet 等不同模型，這裡全部指到同一個模型。</li>
+          <li><code>ENABLE_TOOL_SEARCH</code> 關掉的是 Anthropic 官方才有的「工具搜尋」，不影響讀檔、改檔、執行指令這些工具。</li>
+          <li>內建的網頁搜尋（WebSearch）要由上游代為執行，本站不提供，其他功能照常。</li>
+          <li>出現 400 錯誤、訊息提到 <code>thinking</code>：在 <code>"env"</code> 裡加 <code>"CLAUDE_CODE_DISABLE_THINKING": "1"</code>。
+            訊息是 <code>Extra inputs are not permitted</code>：加 <code>"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1"</code>。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h5">其他工具（Cline、OpenCode、Cherry Studio…）</h2>
+        <p class="mb-1">選「OpenAI 相容」（OpenAI Compatible）的服務商，填：</p>
+        <ul class="mb-0">
+          <li>Base URL：<code id="setup-base"></code>（有些工具會自己補 <code>/v1</code>，那就把結尾的 <code>/v1</code> 拿掉）</li>
+          <li>API Key：你的 <code>sk-</code> key</li>
+          <li>模型：<code id="setup-model-name"></code></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
   <section data-view="models" class="d-none">
     <h1 class="h4 mb-3">模型與價格</h1>
     <div class="table-responsive">

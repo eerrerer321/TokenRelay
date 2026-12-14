@@ -1,6 +1,6 @@
 """資料庫連線。同一份程式碼可接 PostgreSQL（正式）或 SQLite（開發／測試）。"""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
@@ -14,6 +14,15 @@ class Base(DeclarativeBase):
 def utcnow() -> datetime:
     """一律存「不含時區資訊的 UTC 時間」。SQLite 不保存時區，統一格式才不會比較出錯。"""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+TAIWAN = timezone(timedelta(hours=8))
+
+
+def taiwan_day_start(now_utc: datetime) -> datetime:
+    """台灣時間「今天 00:00」，換回不含時區的 UTC（跟資料庫一致）。"""
+    today = now_utc.replace(tzinfo=timezone.utc).astimezone(TAIWAN).replace(hour=0, minute=0, second=0, microsecond=0)
+    return today.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def make_engine(url: str) -> AsyncEngine:

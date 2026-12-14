@@ -703,11 +703,17 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
         usage_id = await place_hold(
             state.sessionmaker, user_id=auth.user_id, api_key_id=auth.api_key_id,
             model=model.name, stream=stream, hold=hold, upstream=upstream.name,
+            daily_limit=state.settings.daily_upstream_limit_micro,
         )
     except HoldRejected as exc:
         limiter.release(auth.user_id)
         if exc.reason == "key_revoked":
             raise OpenAIError(401, "API key 無效或已停用", "invalid_api_key", "authentication_error") from None
+        if exc.reason == "daily_limit":
+            log.warning("今天的上游花費已到上限 daily_upstream_limit_usd，暫停接新請求（user %s, model %s）",
+                        auth.user_id, model.name)
+            raise OpenAIError(503, "站方今天的用量已達上限，暫停服務，請稍後再試或聯絡站長",
+                              "daily_limit_reached", "server_error") from None
         raise OpenAIError(
             402, f"餘額不足：這個請求最多可能花 {format_usd(hold)} 美元", "insufficient_balance", "insufficient_quota"
         ) from None

@@ -5,13 +5,15 @@
 
 import asyncio
 import json
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 
 from app import relay
-from app.billing import TOOLS_MARGIN_TOKENS, HoldRejected, calc_cost, estimate_hold, place_hold
+from app.billing import TOOLS_MARGIN_TOKENS, HoldRejected, calc_cost, estimate_hold, place_hold, settle
 from app.config import ModelConfig, UpstreamConfig
+from app.db import taiwan_day_start, utcnow
 from app.main import create_app
 from app.models import ApiKey, UsageLog
 from app.relay import encode_upstream_body, prepare_upstream_body
@@ -581,6 +583,50 @@ async def test_upstream_cost_is_not_shown_to_users(h, stream):
 def test_reported_upstream_cost_is_validated(value, expected):
     """上游回報的花費只是記錄用，但亂七八糟的數字（字串、負數、NaN、天文數字）要當作沒回報。"""
     assert relay.reported_usd_to_micro(value) == expected
+
+
+async def test_daily_upstream_limit_stops_new_requests(h):
+    """全站今天付給上游的錢（含進行中的預扣）加上這次預扣會超過上限，就不再轉發，也不扣使用者的錢。"""
+    key = await setup_user(h)
+    hold = expected_hold(chat_body())
+    # 昨天（台灣時間）的花費不算進今天
+    async with h.sm.begin() as s:
+        s.add(UsageLog(user_id=1, api_key_id=1, model="gpt-test", stream=False, hold_micro=10**9, cost_micro=10**9,
+                       status="ok", created_at=taiwan_day_start(utcnow()) - timedelta(seconds=1)))
+    # 上游回報 0 元（例如 opencode Go 方案額度內）不算真的花錢
+    h.app.state.settings.daily_upstream_limit_micro = hold + ACTUAL_COST
+    h.upstream.usage_extra = {"cost": 0}
+    for _ in range(3):
+        assert (await post_chat(h, key, chat_body())).status_code == 200
+    # 沒有上游成本紀錄時，用向使用者收的金額（每筆 50）頂替：兩筆之後再加預扣就超過
+    h.upstream.usage_extra = {}
+    for _ in range(2):
+        assert (await post_chat(h, key, chat_body())).status_code == 200
+    calls, balance = len(h.upstream.requests), await h.balance()
+    r = await post_chat(h, key, chat_body())
+    assert r.status_code == 503 and r.json()["error"]["code"] == "daily_limit_reached"
+    assert len(h.upstream.requests) == calls and await h.balance() == balance
+    assert (await last_usage(h)).status == "ok"  # 被擋下的請求沒有留下用量紀錄
+    h.app.state.settings.daily_upstream_limit_micro = None  # 不限制
+    assert (await post_chat(h, key, chat_body())).status_code == 200
+
+
+async def test_daily_upstream_limit_counts_holds_in_progress(h):
+    """進行中的請求還不知道花多少，先用預扣金額算：同時送出的請求不能一起擠過上限。"""
+    await setup_user(h)
+    args = dict(user_id=1, api_key_id=1, model="gpt-test", stream=False, hold=100, daily_limit=150)
+    first = await place_hold(h.sm, **args)
+    with pytest.raises(HoldRejected) as exc:
+        await place_hold(h.sm, **args)
+    assert exc.value.reason == "daily_limit"
+    await settle(h.sm, first, cost=40, status="ok")  # 結算後改用實際金額 40：40 + 100 沒超過
+    second = await place_hold(h.sm, **args)
+    await settle(h.sm, second, cost=40, status="ok")
+
+
+def test_taiwan_day_start():
+    assert taiwan_day_start(datetime(2026, 11, 20, 15, 59)) == datetime(2026, 11, 19, 16, 0)
+    assert taiwan_day_start(datetime(2026, 11, 20, 16, 0)) == datetime(2026, 11, 20, 16, 0)
 
 
 # ---------------------------------------------------------------- 上游出錯

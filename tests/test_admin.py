@@ -13,7 +13,7 @@ from app.db import utcnow
 from app.models import UsageLog
 from app.config_edit import add_section, remove_section, set_values
 from app.main import create_app
-from app.serve import _public_app
+from app.serve import _proxy_app, _public_app
 from tests.conftest import INVITE, RECEIVE, USDT, USDC, auth
 from tests.fakes import UPSTREAM_SECRET, FakeChain, FakeUpstream
 
@@ -122,6 +122,27 @@ async def test_public_entrypoint_blocks_admin_even_with_local_host(ah):
         assert (await public.get("/v1/models")).status_code == 401
     assert (await ah.client.get("/admin")).status_code == 200
     assert "input_price = 1" in ah.text()
+
+
+async def test_proxy_entrypoint_counts_login_failures_per_real_client(ah):
+    """通道進來的連線都是 127.0.0.1：要按通道附上的真實 IP 計數，一個人打錯不能鎖住全站。"""
+    async with await remote_client(_proxy_app(ah.app), base_url="https://relay.example.com") as public:
+        r = await public.post("/api/register", json={"email": "bob@example.com", "password": "correct-horse-1",
+                                                     "invite_code": INVITE})
+        assert r.status_code == 201
+        bad = {"email": "nobody@example.com", "password": "wrong-password"}
+        # 攻擊者自己加 X-Forwarded-For 想冒充別人；通道會把真實 IP 接在最右邊
+        attacker = {"X-Forwarded-For": "198.51.100.7, 203.0.113.66"}
+        for _ in range(ah.app.state.settings.login_max_failures):
+            assert (await public.post("/api/login", json=bad, headers=attacker)).status_code == 401
+        assert (await public.post("/api/login", json=bad, headers=attacker)).status_code == 429
+        good = {"email": "bob@example.com", "password": "correct-horse-1"}
+        # 被冒充的 198.51.100.7 和其他客戶都不受影響
+        for ip in ("198.51.100.7", "203.0.113.10"):
+            r = await public.post("/api/login", json=good, headers={"X-Forwarded-For": ip})
+            assert r.status_code == 200, (ip, r.text)
+        r = await public.get("/admin/api/users", headers={**ADMIN, "X-Forwarded-For": "127.0.0.1"})
+        assert r.status_code == 404
 
 
 async def test_changes_require_custom_header_against_csrf(ah):

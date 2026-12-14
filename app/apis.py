@@ -123,6 +123,8 @@ RESPONSE_TOOL_FIELDS = {
     # 新版 Codex 用的 shell 工具：只收 environment = {"type": "local"}（指令在使用者電腦上跑）。
     # container_auto／container_reference 是在上游的容器裡跑，另外計費，一律不開
     "shell": frozenset({"type", "environment"}),
+    # 把幾個工具包成一組（新版 Codex 的子代理工具 multi_agent_v1）；裡面的工具照同一份白名單逐一檢查，不能再包一層
+    "namespace": frozenset({"type", "name", "description", "tools"}),
 }
 SHELL_LOCAL_ENVIRONMENT = {"type": "local"}
 RESPONSE_ITEM_TYPES = frozenset({
@@ -144,8 +146,9 @@ RESPONSE_CONTENT_FIELDS = {
 }
 RESPONSE_INCLUDE = frozenset({"reasoning.encrypted_content"})  # 不保存對話時，多輪推理要靠它帶回去
 # 工具會送、但站方不轉送的欄位（直接拿掉，不回錯誤，工具才能正常用）：
-# prompt_cache_retention 在 GPT-5.6 之後會讓上游另外收「寫入快取」的費用，站方算不到
-RESPONSES_STRIPPED = frozenset({"prompt_cache_retention"})
+# prompt_cache_retention 在 GPT-5.6 之後會讓上游另外收「寫入快取」的費用，站方算不到；
+# client_metadata 是 Codex（0.174 起）附上的用戶端識別資訊，跟計費無關，也不該讓上游看到客戶是誰
+RESPONSES_STRIPPED = frozenset({"prompt_cache_retention", "client_metadata"})
 
 
 def check_response_input(items) -> int:
@@ -190,18 +193,20 @@ def check_shell_output(output) -> None:
         reject_unknown_fields(entry.get("outcome", {}), SHELL_OUTCOME_FIELDS, "shell_call_output.outcome 裡")
 
 
-def check_response_tools(tools) -> None:
-    if tools is None:
+def check_response_tools(tools, *, in_namespace: bool = False) -> None:
+    if tools is None and not in_namespace:
         return
     if not isinstance(tools, list):
         raise OpenAIError(400, "tools 必須是陣列", "invalid_parameter")
     for tool in tools:
         kind = tool.get("type") if isinstance(tool, dict) else None
         allowed = RESPONSE_TOOL_FIELDS.get(kind) if isinstance(kind, str) else None
-        if allowed is None:
+        if allowed is None or (in_namespace and kind == "namespace"):
             raise OpenAIError(400, f"不支援的工具類型：{str(kind)[:40]}（由上游代執行的工具會另外計費）",
                               "unsupported_parameter")
         reject_unknown_fields(tool, allowed, "tools 裡")
+        if kind == "namespace":
+            check_response_tools(tool.get("tools"), in_namespace=True)
         if kind == "shell" and tool.get("environment") != SHELL_LOCAL_ENVIRONMENT:
             raise OpenAIError(400, 'shell 工具只支援 environment = {"type": "local"}（在上游容器裡執行會另外計費）',
                               "unsupported_parameter")

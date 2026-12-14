@@ -5,18 +5,21 @@ key 外洩頂多被拿去用額度，不能拿來登入帳號、建新 key 或�
 """
 
 import hmac
+import logging
 import math
-import re
+import secrets
 from datetime import datetime, timedelta
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.billing import format_usd
+from app.config import EMAIL_RE
+from app.mailer import reset_message
 from app.db import utcnow
 from app.models import ApiKey, Ledger, PasswordReset, UsageLog, User, WebSession
 from app.security import (
@@ -28,9 +31,9 @@ from app.security import (
     verify_password,
 )
 
+log = logging.getLogger("accounts")
 router = APIRouter(prefix="/api", tags=["帳號"])
 _bearer = HTTPBearer(auto_error=False, description="登入後拿到的 sess- token")
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def iso_utc(value: datetime | None) -> str | None:
@@ -132,9 +135,67 @@ class PasswordResetIn(BaseModel):
     password: str = Field(min_length=10, max_length=128)
 
 
+class PasswordForgotIn(BaseModel):
+    email: str = Field(max_length=254)
+
+
+RESET_TTL = timedelta(minutes=30)
+# 忘記密碼一小時內的申請次數上限：防止有人拿網站的寄信功能轟炸別人的信箱
+FORGOT_WINDOW_SECONDS = 3600
+FORGOT_PER_EMAIL = 3
+FORGOT_PER_IP = 10
+
+
+def create_password_reset(session, user_id: int) -> str:
+    """一次性的重設密碼 token，RESET_TTL 內有效。資料庫只存雜湊；要在呼叫端的交易裡執行。"""
+    token = secrets.token_urlsafe(32)
+    session.add(PasswordReset(user_id=user_id, token_hash=sha256_hex(token), expires_at=utcnow() + RESET_TTL))
+    return token
+
+
+def reset_link(settings, token: str) -> str:
+    """token 放在網址的 # 後面：瀏覽器不會把它送到伺服器的紀錄裡。"""
+    return f"{settings.public_url.rstrip('/')}/#reset/{token}"
+
+
+async def _send_reset_mail(state, user_id: int, to: str, link: str) -> None:
+    message = reset_message(state.settings, to, link, int(RESET_TTL.total_seconds() // 60))
+    try:
+        await anyio.to_thread.run_sync(state.send_mail, message)
+    except Exception:  # 寄信失敗不影響網站其他功能；記下來讓站長查（例如 SMTP 密碼錯）
+        log.exception("寄重設密碼信失敗（user %s）", user_id)
+
+
+@router.post("/password-forgot", status_code=204)
+async def forgot_password(body: PasswordForgotIn, request: Request, background: BackgroundTasks):
+    """寄重設密碼連結到這個 email。
+
+    不管 email 有沒有註冊，回應都一樣（204），而且信是回應送出後才在背景寄：不能拿來查誰在這裡註冊過。
+    """
+    state = request.app.state
+    if not state.settings.mail_enabled:
+        raise HTTPException(404, "這個網站沒有開放寄信重設密碼，請聯絡站長")
+    email = body.email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(400, "email 格式錯誤")
+    ip_key, email_key = f"ip:{client_ip(request)}", f"email:{email}"
+    wait = max(state.forgot_ip_guard.retry_after(ip_key), state.forgot_email_guard.retry_after(email_key))
+    if wait:
+        raise HTTPException(429, f"申請太多次，請 {math.ceil(wait / 60)} 分鐘後再試",
+                            headers={"Retry-After": str(wait)})
+    state.forgot_ip_guard.record_failure(ip_key)
+    state.forgot_email_guard.record_failure(email_key)
+    async with state.sessionmaker.begin() as session:
+        user_id = (await session.execute(select(User.id).where(User.email == email))).scalar_one_or_none()
+        if user_id is None:
+            return
+        token = create_password_reset(session, user_id)
+    background.add_task(_send_reset_mail, state, user_id, email, reset_link(state.settings, token))
+
+
 @router.post("/password-reset", status_code=204)
 async def reset_password(body: PasswordResetIn, request: Request):
-    """用站長給的一次性連結設定新密碼。成功後這個帳號所有登入狀態都失效（被盜用的也一起踢掉）。"""
+    """用重設連結（寄到信箱的，或站長給的）設定新密碼。成功後這個帳號所有登入狀態都失效（被盜用的也一起踢掉）。"""
     guard = request.app.state.login_guard
     ip_key = f"ip:{client_ip(request)}"
     check_not_locked(request, ip_key)  # 擋一直猜連結
@@ -153,7 +214,7 @@ async def reset_password(body: PasswordResetIn, request: Request):
         )).rowcount == 1
         if not used:
             guard.record_failure(ip_key)
-            raise HTTPException(400, "連結無效、已經用過或已過期，請跟站長要一個新的")
+            raise HTTPException(400, "連結無效、已經用過或已過期，請重新申請")
         await session.execute(update(User).where(User.id == row.user_id).values(password_hash=password_hash))
         await session.execute(delete(WebSession).where(WebSession.user_id == row.user_id))
         email = (await session.execute(select(User.email).where(User.id == row.user_id))).scalar_one()
@@ -219,7 +280,8 @@ async def revoke_key(key_id: int, request: Request, user: User = Depends(current
 @router.get("/models")
 async def list_model_prices(request: Request, _user: User = Depends(current_user)):
     """給網頁看的模型與價格。/v1/models 是給工具用的 OpenAI 格式，沒有價格欄位。"""
-    models = request.app.state.settings.open_models()
+    settings = request.app.state.settings
+    models = settings.open_models()
 
     def usd(micro):  # 對話以外的模型只有部分價格（例如圖片只有每張價格），沒有的回 null
         return None if micro is None else format_usd(micro)
@@ -231,7 +293,10 @@ async def list_model_prices(request: Request, _user: User = Depends(current_user
                                        if m.cached_input_price_micro is None else m.cached_input_price_micro),
          "output_price_usd": usd(m.output_price_micro if m.kind == "chat" else None),
          "image_price_usd": usd(m.image_price_micro if m.kind == "image" else None),
-         "max_output_tokens": m.max_output_tokens, "accepts_images": m.kind == "chat" and m.image_tokens > 0}
+         "max_output_tokens": m.max_output_tokens, "accepts_images": m.kind == "chat" and m.image_tokens > 0,
+         # 工具設定頁用：Codex 要 /v1/responses、Claude Code 要 /v1/messages，看上游有沒有開
+         "responses": m.kind == "chat" and settings.upstreams[m.upstream].responses,
+         "messages": m.kind == "chat" and bool(settings.upstreams[m.upstream].anthropic_base_url)}
         for name, m in sorted(models.items())
     ]
 

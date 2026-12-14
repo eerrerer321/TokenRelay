@@ -9,8 +9,7 @@
 不符合的一律回 404，不承認後台存在。
 """
 
-import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 
@@ -21,19 +20,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, func, select
 
 from app import config_edit
-from app.accounts import iso_utc
+from app.accounts import RESET_TTL, create_password_reset, iso_utc, reset_link
 from app.billing import change_balance, format_usd, usd_to_micro
 from app.config import _MODEL_KEYS, ConfigError, Settings
-from app.db import utcnow
-from app.models import PasswordReset, UsageLog, User
-from app.security import WEB_SECURITY_HEADERS, sha256_hex
+from app.db import taiwan_day_start, utcnow
+from app.models import UsageLog, User
+from app.security import WEB_SECURITY_HEADERS
 
 ADMIN_STATIC = Path(__file__).parent / "admin_static"
 ADMIN_FILES = {"admin.html": "text/html", "admin.js": "text/javascript"}
 LOCAL_CLIENTS = {"127.0.0.1", "::1"}
 LOCAL_HOSTNAMES = {"localhost", "127.0.0.1", "[::1]"}
 PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "forwarded", "x-real-ip", "cf-connecting-ip")
-RESET_TTL = timedelta(minutes=30)
 
 
 def _hostname(host: str) -> str:
@@ -229,14 +227,9 @@ async def upstream_models(name: str, request: Request):
 
 # ---------------------------------------------------------------- 收益試算
 
-TAIWAN = timezone(timedelta(hours=8))
-
-
 def revenue_periods(now_utc: datetime) -> list[tuple[str, str, datetime]]:
     """（代號、名稱、起點）。起點是不含時區的 UTC，跟資料庫一致；「今天」從台灣時間 00:00 算起。"""
-    today = now_utc.replace(tzinfo=timezone.utc).astimezone(TAIWAN).replace(hour=0, minute=0, second=0,
-                                                                              microsecond=0)
-    return [("today", "今天（台灣時間 00:00 起）", today.astimezone(timezone.utc).replace(tzinfo=None)),
+    return [("today", "今天（台灣時間 00:00 起）", taiwan_day_start(now_utc)),
             ("7d", "過去 7 天", now_utc - timedelta(days=7)),
             ("30d", "過去 30 天", now_utc - timedelta(days=30))]
 
@@ -297,14 +290,13 @@ async def list_users(request: Request):
 
 @router.post("/api/users/{user_id}/reset-link")
 async def create_reset_link(user_id: int, request: Request):
-    """一次性的重設密碼連結，30 分鐘內有效。token 放在網址的 # 後面：瀏覽器不會把它送到伺服器的紀錄裡。"""
-    token = secrets.token_urlsafe(32)
+    """一次性的重設密碼連結（客戶收不到信、或沒開寄信時用）。"""
     async with request.app.state.sessionmaker.begin() as session:
         if await session.get(User, user_id) is None:
             raise HTTPException(404, "找不到這個使用者")
-        session.add(PasswordReset(user_id=user_id, token_hash=sha256_hex(token), expires_at=utcnow() + RESET_TTL))
-    base = request.app.state.settings.public_url.rstrip("/")
-    return {"link": f"{base}/#reset/{token}", "expires_minutes": int(RESET_TTL.total_seconds() // 60)}
+        token = create_password_reset(session, user_id)
+    return {"link": reset_link(request.app.state.settings, token),
+            "expires_minutes": int(RESET_TTL.total_seconds() // 60)}
 
 
 class CreditIn(BaseModel):

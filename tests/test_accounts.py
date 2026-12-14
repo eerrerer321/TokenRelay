@@ -140,3 +140,90 @@ async def test_invite_code_guessing_is_locked(h):
     r = await h.client.post("/api/register", json={"email": "x@example.com", "password": "long-enough-pw",
                                                    "invite_code": INVITE})
     assert r.status_code == 429
+
+
+# ---------------------------------------------------------------- 忘記密碼（寄信）
+
+
+def enable_mail(h) -> list:
+    """開寄信，把真的 SMTP 換成記在清單裡。"""
+    settings = h.app.state.settings
+    settings.smtp_host, settings.smtp_from, settings.public_url = "smtp.test", "relay@example.com", "https://r.test/"
+    sent = []
+    h.app.state.send_mail = sent.append
+    return sent
+
+
+async def forgot(client, email: str):
+    return await client.post("/api/password-forgot", json={"email": email})
+
+
+async def test_forgot_password_mails_a_one_time_link(h):
+    sent = enable_mail(h)
+    old_session = await h.register_login("alice@example.com", "correct-horse-1")
+    assert (await forgot(h.client, " Alice@Example.com ")).status_code == 204
+    assert len(sent) == 1 and sent[0]["To"] == "alice@example.com" and sent[0]["From"] == "relay@example.com"
+    body = sent[0].get_content()
+    link = next(line for line in body.splitlines() if line.startswith("https://r.test/#reset/"))
+    token = link.rsplit("/", 1)[1]
+    r = await h.client.post("/api/password-reset", json={"token": token, "password": "brand-new-pass"})
+    assert r.status_code == 204
+    assert (await login(h.client, "alice@example.com", "brand-new-pass")).status_code == 200
+    assert (await h.client.get("/api/me", headers=auth(old_session))).status_code == 401  # 舊登入失效
+    # 同一封信的連結只能用一次
+    r = await h.client.post("/api/password-reset", json={"token": token, "password": "another-pass-1"})
+    assert r.status_code == 400
+
+
+async def test_forgot_password_does_not_reveal_who_registered(h):
+    sent = enable_mail(h)
+    await h.register_login("alice@example.com")
+    r1, r2 = await forgot(h.client, "alice@example.com"), await forgot(h.client, "nobody@example.com")
+    assert (r1.status_code, r1.content) == (r2.status_code, r2.content) == (204, b"")
+    assert [m["To"] for m in sent] == ["alice@example.com"]
+
+
+async def test_forgot_password_cannot_be_used_to_flood_a_mailbox(h):
+    sent = enable_mail(h)
+    await h.register_login("alice@example.com")
+    for _ in range(3):
+        assert (await forgot(h.client, "alice@example.com")).status_code == 204
+    assert (await forgot(h.client, "alice@example.com")).status_code == 429
+    # 換 IP 也一樣：上限是跟著 email 走
+    transport = httpx.ASGITransport(app=h.app, client=("10.9.9.9", 1234))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as other:
+        assert (await forgot(other, "alice@example.com")).status_code == 429
+    assert len(sent) == 3
+    # 同一個 IP 換很多 email 也有上限
+    for i in range(7):
+        assert (await forgot(h.client, f"x{i}@example.com")).status_code == 204
+    assert (await forgot(h.client, "y@example.com")).status_code == 429
+
+
+async def test_forgot_password_mail_failure_is_logged_not_shown(h, caplog):
+    enable_mail(h)
+    await h.register_login("alice@example.com")
+
+    def broken(_message):
+        raise OSError("smtp down")
+
+    h.app.state.send_mail = broken
+    assert (await forgot(h.client, "alice@example.com")).status_code == 204
+    assert "寄重設密碼信失敗" in caplog.text
+
+
+async def test_forgot_password_is_off_without_smtp(h):
+    await h.register_login("alice@example.com")
+    r = await forgot(h.client, "alice@example.com")
+    assert r.status_code == 404 and "聯絡站長" in r.json()["detail"]
+
+
+async def test_model_list_says_which_tools_can_use_each_model(h):
+    """工具設定頁靠這兩個欄位決定 Codex（responses）和 Claude Code（messages）能選哪些模型。"""
+    await h.add_model("full")  # 假上游 fake：三種格式都開
+    await h.add_model("chat-only", upstream="plain")
+    await h.add_model("embed", kind="embedding", output_price=None)
+    token = await h.register_login()
+    rows = {m["name"]: m for m in (await h.client.get("/api/models", headers=auth(token))).json()}
+    assert {name: (m["responses"], m["messages"]) for name, m in rows.items()} == {
+        "full": (True, True), "chat-only": (False, False), "embed": (False, False)}

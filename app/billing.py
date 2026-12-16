@@ -1,15 +1,27 @@
 """計費：費用計算、預扣、結算、帳本。金額單位一律 micro-USD（1 = 0.000001 美元）。"""
 
+import logging
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import taiwan_day_start, utcnow
 from app.models import ApiKey, Ledger, UsageLog, User
+from app.settlement import (
+    DailyBudgetReserve,
+    UsageOverage,
+    clear_settlement_intent,
+    load_settlement_intents,
+    quarantine_corrupt_intent,
+    save_usage_reference,
+)
+
+log = logging.getLogger("relay.billing")
 
 MICRO = 1_000_000
+DAILY_BUDGET_LOCK_ID = 70829104123456  # PostgreSQL 每日上限檢查專用交易鎖 ID
 INPUT_MARGIN_TOKENS = 64  # 上游套對話模板時額外加的少量 token
 # 請求帶工具時，上游會自動加一段看不到的「工具使用說明」並算進輸入（Anthropic 約 300～500 tokens），
 # 請求的 byte 數裡沒有它，所以預扣另外加這麼多
@@ -96,35 +108,70 @@ class HoldRejected(Exception):
 
 
 async def upstream_spend_today(session: AsyncSession) -> int:
-    """台灣時間今天 00:00 起，站方付給上游的錢（含進行中請求的預扣），micro-USD。
+    """台灣時間今天 00:00 起，站方付給上游的錢（含進行中請求的保留額度），micro-USD。
 
-    已結算：有上游花費紀錄（上游回報或用進價估算）就用它，沒有就用向使用者收的金額頂替（寧可算多）。
-    進行中：還不知道要花多少，用預扣金額（最壞情況）。
+    已結算：優先採用上游花費。成本不明時仍保留原預算，不因退給客戶就低估站方支出。
+    進行中：即使請求跨過台灣午夜尚未結算，仍計入其每日預算保留額度（max(預扣, 最壞進價)）。
     上游回報花費是 0 的（例如 opencode Go 的方案額度內）就是 0：這個上限只管真的要付的錢。
     """
-    spend = case((UsageLog.status == "pending", UsageLog.hold_micro),
-                 else_=func.coalesce(UsageLog.upstream_cost_micro, UsageLog.cost_micro, 0))
-    return (await session.execute(
-        select(func.coalesce(func.sum(spend), 0)).where(UsageLog.created_at >= taiwan_day_start(utcnow()))
-    )).scalar_one()
+    day_start = taiwan_day_start(utcnow())
+    spend = case(
+        (UsageLog.status == "pending", func.coalesce(DailyBudgetReserve.reserve_micro, UsageLog.hold_micro)),
+        (UsageLog.status.in_(("upstream_error", "upstream_unreachable")), 0),
+        else_=func.coalesce(UsageLog.upstream_cost_micro, DailyBudgetReserve.reserve_micro, UsageLog.cost_micro, 0),
+    )
+    stmt = (
+        select(func.coalesce(func.sum(spend), 0))
+        .select_from(UsageLog)
+        .outerjoin(DailyBudgetReserve, DailyBudgetReserve.usage_id == UsageLog.id)
+        .where(
+            or_(
+                UsageLog.status == "pending",
+                UsageLog.created_at >= day_start,
+                UsageLog.settled_at >= day_start,
+            )
+        )
+    )
+    return int((await session.execute(stmt)).scalar_one())
 
 
 async def place_hold(
     sm: async_sessionmaker, *, user_id: int, api_key_id: int, model: str, stream: bool, hold: int,
-    upstream: str = "", daily_limit: int | None = None,
+    upstream: str = "", daily_limit: int | None = None, budget_reserve: int | None = None,
 ) -> int:
     """建立 pending 的用量紀錄並預扣，回傳用量紀錄 id。失敗時整個交易撤銷，什麼都沒寫入。
 
     預扣成功 = 站方正式接受這個請求，所以「key 仍然啟用」也在同一個交易裡再確認一次：
     驗證 key 之後、讀完請求內容之前被停用的 key，不能再花到錢。
-    daily_limit：全站每天的上游花費上限，加上這次的預扣會超過就拒絕。
-    在同一個交易裡算，SQLite 交易排隊執行，不會兩個請求同時通過；PostgreSQL 上同時送出的請求可能一起通過（略超一點）。
+    daily_limit：全站每天的上游花費上限，加上這次的保留額度會超過就拒絕。
+    SQLite 交易透過 BEGIN IMMEDIATE 排隊；PostgreSQL 則透過交易層級 advisory lock 序列化預算檢查。
+    budget_reserve：選填的每日預算保留額度（通常為 max(hold, 最壞進價估算)），未傳入時沿用 hold。
     """
     if hold < 0:  # 只有站長把模型設定填錯才會發生；負的預扣等於先送使用者額度
         raise ValueError(f"預扣金額不可為負：{hold}")
+    if budget_reserve is not None and budget_reserve < 0:
+        raise ValueError(f"預算保留金額不可為負：{budget_reserve}")
+    effective_reserve = max(hold, budget_reserve) if budget_reserve is not None else hold
     async with sm.begin() as session:
-        if daily_limit is not None and await upstream_spend_today(session) + hold > daily_limit:
-            raise HoldRejected("daily_limit")
+        # 由對帳交易結案後才恢復同一上游、同一模型，重啟也不能繞過。
+        from app.reconciliation import UsageResolution
+
+        paused = await session.scalar(
+            select(UsageLog.id).outerjoin(UsageResolution, UsageResolution.usage_id == UsageLog.id)
+            .where(UsageLog.status == "over_hold", UsageLog.upstream == upstream,
+                   UsageLog.model == model, UsageResolution.usage_id.is_(None)).limit(1)
+        )
+        if paused is not None:
+            raise HoldRejected("over_hold")
+        if daily_limit is not None:
+            bind = session.get_bind()
+            if bind is not None and bind.dialect.name == "postgresql":
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(:key)"),
+                    {"key": DAILY_BUDGET_LOCK_ID},
+                )
+            if await upstream_spend_today(session) + effective_reserve > daily_limit:
+                raise HoldRejected("daily_limit")
         # FOR SHARE 鎖住這把 key 直到預扣提交：停用 key 的 UPDATE 會等這裡結束，
         # 所以「停用成功」之後不會再有請求預扣成功。SQLite 會略過這個語法（它本來就整筆交易排隊）
         active = (await session.execute(
@@ -137,6 +184,8 @@ async def place_hold(
                          hold_micro=hold)
         session.add(usage)
         await session.flush()
+        if effective_reserve != hold or daily_limit is not None:
+            session.add(DailyBudgetReserve(usage_id=usage.id, reserve_micro=effective_reserve))
         if not await change_balance(session, user_id, -hold, "hold", f"usage:{usage.id}", require_sufficient=True):
             raise HoldRejected("insufficient_balance")
         return usage.id
@@ -155,19 +204,33 @@ async def settle(
     upstream_cost: int | None = None,
     upstream_cost_estimated: bool | None = None,
     upstream_allowance: int | None = None,
+    request_id: str | None = None,
 ) -> bool:
-    """結算一筆預扣：退回 hold - cost（若實際比預扣還貴，差額照扣）。保證只會結算一次。
+    """結算一筆預扣：最多扣到 hold（絕不透支，超出預扣時狀態改記為 over_hold），退回 hold - effective_cost。
 
-    upstream_* 只記下來給收益試算用，不影響向使用者收的錢。
+    保證只會結算一次；upstream_* 獨立保存真實供應商花費，不影響客戶端實扣金額（cost_micro）。
     """
+    if cost < 0:
+        raise ValueError(f"結算金額不可為負：{cost}")
     async with sm.begin() as session:
-        # 先 UPDATE 再讀：status='pending' 條件讓第二次結算改到 0 列，直接結束
+        row = (
+            await session.execute(
+                select(UsageLog.user_id, UsageLog.hold_micro, UsageLog.status)
+                .where(UsageLog.id == usage_id)
+                .with_for_update()
+            )
+        ).first()
+        if row is None or row.status != "pending":
+            return False
+        user_id, hold, _current_status = row
+        effective_cost = min(cost, hold)
+        effective_status = "over_hold" if cost > hold else status
         result = await session.execute(
             update(UsageLog)
             .where(UsageLog.id == usage_id, UsageLog.status == "pending")
             .values(
-                status=status,
-                cost_micro=cost,
+                status=effective_status,
+                cost_micro=effective_cost,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 upstream_status=upstream_status,
@@ -181,27 +244,53 @@ async def settle(
         )
         if result.rowcount != 1:
             return False
-        user_id, hold = (
-            await session.execute(select(UsageLog.user_id, UsageLog.hold_micro).where(UsageLog.id == usage_id))
-        ).one()
-        refund = hold - cost
-        if refund:
+        refund = hold - effective_cost
+        if cost > hold:
+            session.add(UsageOverage(usage_id=usage_id, excess_micro=cost - hold))
+        if refund > 0:
             await change_balance(session, user_id, refund, "settle", f"usage:{usage_id}")
+        if request_id:
+            await save_usage_reference(session, usage_id, request_id)
     return True
 
 
 async def settle_abandoned_holds(sm: async_sessionmaker) -> int:
-    """伺服器啟動時呼叫：上次當機或關機時還沒結算的預扣，照「拿不到用量」的規則收全額預扣，回傳處理了幾筆。
-
-    只適用單一程序：啟動當下不會有其他程序的請求還在進行中（同攻防清單 C）。
+    """伺服器啟動（取得獨占服務鎖後）呼叫：
+    1. 先將本地持久復原佇列中已知的結算意圖僅重放一次；
+    2. 再把其餘仍停在 pending 的未知預扣轉為 'abandoned'（維持保留全額預扣，待人工複核）。
     """
+    settled_count = 0
+    for path, intent in load_settlement_intents(sm):
+        if intent is None:
+            quarantine_corrupt_intent(path)
+            continue
+        kwargs: dict = {
+            "cost": intent.cost,
+            "status": intent.status,
+            "prompt_tokens": intent.prompt_tokens,
+            "completion_tokens": intent.completion_tokens,
+            "upstream_status": intent.upstream_status,
+            "cached_tokens": intent.cached_tokens,
+            "upstream_cost": intent.upstream_cost,
+            "upstream_cost_estimated": intent.upstream_cost_estimated,
+            "upstream_allowance": intent.upstream_allowance,
+        }
+        if intent.request_id is not None:
+            kwargs["request_id"] = intent.request_id
+        if await settle(sm, intent.usage_id, **kwargs):
+            settled_count += 1
+        else:
+            log.info("復原佇列中的用量 #%s 已非 pending 或不存在，略過重複結算", intent.usage_id)
+        clear_settlement_intent(path)
+
     async with sm() as session:
         rows = (await session.execute(
             select(UsageLog.id, UsageLog.hold_micro).where(UsageLog.status == "pending")
         )).all()
     for usage_id, hold in rows:
-        await settle(sm, usage_id, cost=hold, status="abandoned")
-    return len(rows)
+        if await settle(sm, usage_id, cost=hold, status="abandoned"):
+            settled_count += 1
+    return settled_count
 
 
 class ConcurrencyLimiter:

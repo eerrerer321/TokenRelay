@@ -20,6 +20,12 @@ from app.billing import usd_to_micro
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 CONFIG_PATH = Path("config.ini")
+# 已知區塊鏈名稱對應的 EIP-155 chain_id（測試套件使用 bsc-test = 97）
+KNOWN_CHAIN_IDS: dict[str, int] = {
+    "bsc-testnet": 97,
+    "bsc": 56,
+    "bsc-test": 97,
+}
 
 
 class ConfigError(Exception):
@@ -135,7 +141,8 @@ class ModelConfig(BaseModel):
     image_price_micro: int | None = Field(default=None, ge=0)  # 每張圖幾 micro-USD。image 必填
     # 上游回報「快取命中」的輸入 token 改用這個價格；None = 不打折，照輸入價收
     cached_input_price_micro: int | None = Field(default=None, ge=0)
-    # 上游的進價：只給後台算利潤、按倍數訂價用，不影響收費
+    # 上游進價：計算每日預算、利潤及按倍數訂價用。
+    cost_image_price_micro: int | None = Field(default=None, ge=0)
     cost_input_price_micro: int | None = Field(default=None, ge=0)
     cost_output_price_micro: int | None = Field(default=None, ge=0)
     cost_cached_input_price_micro: int | None = Field(default=None, ge=0)
@@ -197,11 +204,16 @@ class Settings(BaseModel):
 
     # ---- 鏈上儲值（方案 B：單一收款地址 + 金額尾數）----
     chain_name: str = "bsc-testnet"
+    chain_id: int | None = Field(default=None, gt=0)
     chain_rpc_url: str = ""
     chain_confirmations: int = 15
     chain_poll_seconds: float = 10
     chain_max_block_range: int = 500
     chain_start_block: int | None = None  # 第一次啟動從哪個區塊開始掃；留空 = 從當下開始
+    chain_max_head_age_seconds: float = Field(default=120.0, gt=0)  # 最新區塊時間戳最多落後幾秒
+    chain_head_stall_seconds: float = Field(default=120.0, gt=0)  # 鏈高最多幾秒沒推進視為停滯
+    chain_max_scan_age_seconds: float | None = Field(default=None, gt=0)  # 上次成功掃鏈最多幾秒前
+    chain_max_block_lag: int | None = Field(default=None, gt=0)  # 掃鏈最多落後已確認高度幾塊仍可開單
     receive_address: str = ""  # 你自己錢包的收款地址（只需要地址，不需要私鑰）
     tokens: dict[str, TokenConfig] = {}
     deposit_ttl_minutes: int = 30
@@ -247,6 +259,33 @@ class Settings(BaseModel):
                 raise ValueError(f"模型 {model.name} 指定的上游 {model.upstream} 不存在"
                                  f"（要有一個 [upstream:{model.upstream}] 區段）")
         return self
+
+    @model_validator(mode="after")
+    def _check_chain(self) -> "Settings":
+        known_id = KNOWN_CHAIN_IDS.get(self.chain_name)
+        if self.chain_id is not None and known_id is not None and self.chain_id != known_id:
+            raise ValueError(
+                f"[chain] chain_id：已知鏈 {self.chain_name} 的 chain_id 應為 {known_id}，不可設為 {self.chain_id}"
+            )
+        if self.chain_enabled and self.resolved_chain_id() is None:
+            raise ValueError("[chain] chain_id：使用自訂鏈時必須填寫 chain_id")
+        return self
+
+    def resolved_chain_id(self) -> int | None:
+        """回傳預期的數字 chain_id（顯式設定優先，否則查已知鏈名稱）。"""
+        if self.chain_id is not None:
+            return self.chain_id
+        return KNOWN_CHAIN_IDS.get(self.chain_name)
+
+    def effective_max_scan_age_seconds(self) -> float:
+        if self.chain_max_scan_age_seconds is not None:
+            return self.chain_max_scan_age_seconds
+        return max(self.chain_poll_seconds * 6, 60.0)
+
+    def effective_max_block_lag(self) -> int:
+        if self.chain_max_block_lag is not None:
+            return self.chain_max_block_lag
+        return self.chain_max_block_range
 
     @property
     def mail_enabled(self) -> bool:
@@ -298,12 +337,17 @@ _SECTION_FIELDS = {
     },
     "chain": {
         "name": "chain_name",
+        "chain_id": "chain_id",
         "rpc_url": "chain_rpc_url",
         "receive_address": "receive_address",
         "confirmations": "chain_confirmations",
         "poll_seconds": "chain_poll_seconds",
         "max_block_range": "chain_max_block_range",
         "start_block": "chain_start_block",
+        "max_head_age_seconds": "chain_max_head_age_seconds",
+        "head_stall_seconds": "chain_head_stall_seconds",
+        "max_scan_age_seconds": "chain_max_scan_age_seconds",
+        "max_block_lag": "chain_max_block_lag",
     },
     "deposit": {
         "ttl_minutes": "deposit_ttl_minutes",
@@ -318,7 +362,7 @@ _TOKEN_KEYS = {"contract", "decimals"}
 _UPSTREAM_KEYS = {"base_url", "api_key", "responses", "anthropic_base_url", "anthropic_auth", "headers",
                   "session_header"}
 _PRICE_KEYS = ("input_price", "output_price", "cached_input_price", "image_price",
-               "cost_input_price", "cost_output_price", "cost_cached_input_price")
+               "cost_input_price", "cost_output_price", "cost_cached_input_price", "cost_image_price")
 _MODEL_KEYS = {"upstream", "upstream_model", *_PRICE_KEYS, "max_output_tokens", "max_tokens_field", "image_tokens",
                "enabled", "kind"}
 _MODEL_KEY_NAMES = {f"{key}_micro": key for key in _PRICE_KEYS}

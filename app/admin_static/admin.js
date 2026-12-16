@@ -32,7 +32,9 @@ async function api(path, { method = "GET", body } = {}) {
   const data = resp.status === 204 ? null : await resp.json().catch(() => null);
   if (!resp.ok) {
     const detail = data && data.detail;
-    throw new Error(typeof detail === "string" ? detail : `請求失敗（HTTP ${resp.status}）`);
+    const err = new Error(typeof detail === "string" ? detail : `請求失敗（HTTP ${resp.status}）`);
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -87,8 +89,14 @@ async function loadOverview() {
   $("stat-owed").textContent = trimPrice(data.owed_usd) || "0";
   $("stat-revenue").textContent = trimPrice(data.revenue_30d_usd) || "0";
   $("stat-requests").textContent = data.requests_30d;
+  const unresolved = Number(data.unresolved_reviews || 0);
+  $("recon-badge").textContent = unresolved > 0 ? String(unresolved) : "";
+  $("recon-badge").classList.toggle("d-none", unresolved <= 0);
   $("wallet-chain").textContent = data.chain;
   $("wallet-address").textContent = data.receive_address || "（config.ini 還沒填收款地址）";
+  $("scan-health").textContent = data.scan
+    ? `掃鏈${data.scan.ready ? "正常" : "未就緒"}，積壓 ${data.scan.backlog_blocks} 塊，最近成功：${fmtTime(data.scan.last_scan_at) || "尚無紀錄"}`
+    : "";
   $("wallet-error").classList.toggle("d-none", !data.wallet_error);
   $("wallet-error").textContent = data.wallet_error ? "查不到餘額：" + data.wallet_error : "";
   const tbody = $("wallet-list");
@@ -129,7 +137,8 @@ async function loadModels() {
     el("td", { class: "small" }, `${m.upstream} / ${m.upstream_model}`),
     m.kind === "image" ? price(m.image_price && `${trimPrice(m.image_price)} / 張`) : price(m.input_price),
     price(m.kind === "chat" ? m.cached_input_price ?? m.input_price : null), price(m.output_price),
-    price(m.cost_input_price), price(m.cost_cached_input_price), price(m.cost_output_price),
+    m.kind === "image" ? price(m.cost_image_price && `${trimPrice(m.cost_image_price)} / 張`) : price(m.cost_input_price),
+    price(m.cost_cached_input_price), price(m.cost_output_price),
     el("td", { class: "text-end small" }, [ratio(m.input_price, m.cost_input_price),
       ratio(m.output_price, m.cost_output_price)].filter(Boolean).join(" / ") || "—"),
     el("td", { class: "text-end" }, el("button", {
@@ -153,7 +162,7 @@ function toggleModel(model, input) {
 
 // 表單欄位 → config.ini 的名稱
 const FIELDS = ["kind", "upstream", "upstream_model", "input_price", "cached_input_price", "output_price",
-  "image_price", "cost_input_price", "cost_cached_input_price", "cost_output_price", "max_output_tokens",
+  "image_price", "cost_image_price", "cost_input_price", "cost_cached_input_price", "cost_output_price", "max_output_tokens",
   "max_tokens_field", "image_tokens"];
 const PRICE_FIELDS = new Set(FIELDS.filter((f) => f.endsWith("_price")));
 const DEFAULTS = { kind: "chat", max_output_tokens: "4096", max_tokens_field: "max_tokens", image_tokens: "0" };
@@ -188,12 +197,40 @@ function applyKind() {
 
 $("f-kind").addEventListener("change", applyKind);
 
+const COST_FIELDS = ["cost_input_price", "cost_cached_input_price", "cost_output_price", "cost_image_price"];
+let upstreamCatalog = [];
+let catalogFetchSeq = 0;
+let lastUpstreamModel = "";
+const manualCostDirty = new Set();
+
+function resetUpstreamCatalog() {
+  catalogFetchSeq += 1;
+  upstreamCatalog = [];
+  $("upstream-model-options").replaceChildren();
+  $("f-fetch-hint").textContent = "";
+}
+
+function clearCostPrices({ keepManual = false } = {}) {
+  const form = $("model-form");
+  for (const field of COST_FIELDS) {
+    if (keepManual && manualCostDirty.has(field)) continue;
+    form[field].value = "";
+    manualCostDirty.delete(field);
+  }
+}
+
+for (const id of ["f-cost-in", "f-cost-cached", "f-cost-out", "f-cost-image"]) {
+  $(id).addEventListener("input", (event) => {
+    manualCostDirty.add(event.target.name);
+  });
+}
+
 function openModelForm(model) {
   editing = model;
   const form = $("model-form");
   form.reset();
-  $("upstream-model-options").replaceChildren();
-  $("f-fetch-hint").textContent = "";
+  resetUpstreamCatalog();
+  manualCostDirty.clear();
   $("f-upstream").replaceChildren(...modelData.upstreams.map((u) => el("option", { value: u }, u)));
   $("model-modal-title").textContent = model ? `編輯模型：${model.name}` : "新增模型";
   form.name.readOnly = Boolean(model);
@@ -204,10 +241,15 @@ function openModelForm(model) {
     form[field].value = PRICE_FIELDS.has(field) ? trimPrice(value) : (value ?? "");
   }
   if (model && model.upstream_model === model.name) form.upstream_model.value = "";
+  lastUpstreamModel = form.upstream_model.value;
   applyKind();
   $("model-delete").classList.toggle("d-none", !model);
   bootstrap.Modal.getOrCreateInstance($("model-modal")).show();
 }
+
+$("model-modal").addEventListener("hidden.bs.modal", () => {
+  resetUpstreamCatalog();
+});
 
 $("model-add").addEventListener("click", () => openModelForm(null));
 
@@ -216,24 +258,33 @@ $("f-apply-multiplier").addEventListener("click", () => {
   const k = Number($("f-multiplier").value);
   if (!(k > 0)) return showAlert("倍數要是大於 0 的數字");
   const pairs = [["cost_input_price", "input_price"], ["cost_cached_input_price", "cached_input_price"],
-    ["cost_output_price", "output_price"]];
+    ["cost_output_price", "output_price"], ["cost_image_price", "image_price"]];
   for (const [cost, sale] of pairs) {
+    if (!fieldUsed(form, cost)) continue;
     const micro = toMicro(form[cost].value);
     if (micro !== null && form[cost].value.trim() !== "") form[sale].value = fromMicro(Math.ceil(micro * k - 1e-9));
   }
 });
 
-let upstreamCatalog = [];
+$("f-upstream").addEventListener("change", () => {
+  resetUpstreamCatalog();
+  clearCostPrices();
+});
 
 $("f-fetch").addEventListener("click", () => guarded(async () => {
+  const seq = ++catalogFetchSeq;
   const name = $("f-upstream").value;
   $("f-fetch-hint").textContent = "載入中…";
+  let catalog;
   try {
-    upstreamCatalog = await api(`/admin/api/upstreams/${encodeURIComponent(name)}/models`);
+    catalog = await api(`/admin/api/upstreams/${encodeURIComponent(name)}/models`);
   } catch (err) {
+    if (seq !== catalogFetchSeq) return;
     $("f-fetch-hint").textContent = "";
     throw err;
   }
+  if (seq !== catalogFetchSeq || $("f-upstream").value !== name) return;
+  upstreamCatalog = catalog;
   $("upstream-model-options").replaceChildren(...upstreamCatalog.map((m) => el("option", { value: m.id })));
   const priced = upstreamCatalog.filter((m) => m.cost_input_price).length;
   $("f-fetch-hint").textContent = `上游有 ${upstreamCatalog.length} 個模型，點欄位就能挑選`
@@ -242,12 +293,22 @@ $("f-fetch").addEventListener("click", () => guarded(async () => {
 
 $("f-upstream-model").addEventListener("change", (event) => {
   const form = $("model-form");
-  const found = upstreamCatalog.find((m) => m.id === event.target.value);
-  if (!found) return;
-  for (const field of ["cost_input_price", "cost_cached_input_price", "cost_output_price"]) {
-    if (found[field]) form[field].value = trimPrice(found[field]);
+  const value = event.target.value;
+  const found = upstreamCatalog.find((m) => m.id === value);
+  if (found) {
+    for (const field of COST_FIELDS) {
+      const price = found[field];
+      form[field].value = (price !== null && price !== undefined && price !== "") ? trimPrice(price) : "";
+      manualCostDirty.delete(field);
+    }
+    if (!editing && !form.name.value) form.name.value = found.id;
+    lastUpstreamModel = value;
+    return;
   }
-  if (!editing && !form.name.value) form.name.value = found.id;
+  if (value !== lastUpstreamModel) {
+    clearCostPrices({ keepManual: true });
+    lastUpstreamModel = value;
+  }
 });
 
 $("model-form").addEventListener("submit", (event) => {
@@ -291,6 +352,53 @@ $("model-delete").addEventListener("click", () => {
 // ---------------------------------------------------------------- 使用者
 
 let creditUser = null;
+let creditSubmitting = false;
+let activeCreditOpId = "";
+const CREDIT_STORAGE_KEY = "admin_credit_pending";
+
+function generateOpId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function loadPendingCredit() {
+  try {
+    const raw = globalThis.sessionStorage ? globalThis.sessionStorage.getItem(CREDIT_STORAGE_KEY) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.operationId === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingCredit(entry) {
+  try {
+    if (globalThis.sessionStorage) {
+      globalThis.sessionStorage.setItem(CREDIT_STORAGE_KEY, JSON.stringify(entry));
+    }
+  } catch {
+    // 無痕模式或停用 storage 時退回記憶體狀態
+  }
+}
+
+function clearPendingCredit() {
+  try {
+    if (globalThis.sessionStorage) globalThis.sessionStorage.removeItem(CREDIT_STORAGE_KEY);
+  } catch {
+    // 忽略
+  }
+}
+
+let pendingCreditOp = loadPendingCredit();
 
 async function loadUsers() {
   const users = await api("/admin/api/users");
@@ -334,24 +442,94 @@ $("reset-copy").addEventListener("click", async () => {
 // 關掉視窗就把連結清掉，不要留在畫面上
 $("reset-modal").addEventListener("hidden.bs.modal", () => { $("reset-link").value = ""; });
 
+function syncCreditOpDisplay(isRetry) {
+  $("credit-op-id").textContent = activeCreditOpId || "-";
+  $("credit-retry-hint").classList.toggle("d-none", !isRetry);
+}
+
 function openCredit(user) {
   creditUser = user;
+  const form = $("credit-form");
+  form.reset();
+  creditSubmitting = false;
+  $("credit-submit").disabled = false;
+  $("credit-submit").textContent = "確定調整";
   $("credit-email").textContent = user.email;
-  $("credit-form").reset();
+  pendingCreditOp = pendingCreditOp || loadPendingCredit();
+  if (pendingCreditOp && pendingCreditOp.userId === user.id) {
+    form.usd.value = pendingCreditOp.usd;
+    form.note.value = pendingCreditOp.note;
+    activeCreditOpId = pendingCreditOp.operationId;
+    syncCreditOpDisplay(true);
+  } else {
+    activeCreditOpId = generateOpId();
+    syncCreditOpDisplay(false);
+  }
   bootstrap.Modal.getOrCreateInstance($("credit-modal")).show();
+}
+
+for (const input of [$("credit-usd"), $("credit-note")]) {
+  input.addEventListener("input", () => {
+    if (!creditUser) return;
+    const usd = $("credit-usd").value.trim();
+    const note = $("credit-note").value.trim();
+    const matchesPending = pendingCreditOp && pendingCreditOp.userId === creditUser.id
+      && pendingCreditOp.usd === usd && pendingCreditOp.note === note;
+    if (matchesPending) {
+      activeCreditOpId = pendingCreditOp.operationId;
+      syncCreditOpDisplay(true);
+    } else {
+      activeCreditOpId = generateOpId();
+      syncCreditOpDisplay(false);
+    }
+  });
 }
 
 $("credit-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  if (creditSubmitting || !creditUser) return;
   const form = event.target;
   const user = creditUser;
-  if (!confirm(`確定要調整 ${user.email} 的餘額 ${form.usd.value} 美元？`)) return;
+  const usd = form.usd.value.trim();
+  const note = form.note.value.trim();
+  if (!confirm(`確定要調整 ${user.email} 的餘額 ${usd} 美元？`)) return;
+
+  const samePending = pendingCreditOp && pendingCreditOp.userId === user.id
+    && pendingCreditOp.usd === usd && pendingCreditOp.note === note;
+  const operationId = samePending ? pendingCreditOp.operationId : (activeCreditOpId || generateOpId());
+  activeCreditOpId = operationId;
+  pendingCreditOp = { userId: user.id, usd, note, operationId };
+  savePendingCredit(pendingCreditOp);
+  syncCreditOpDisplay(Boolean(samePending));
+
+  creditSubmitting = true;
+  $("credit-submit").disabled = true;
+  $("credit-submit").textContent = "處理中…";
   guarded(async () => {
-    const data = await api(`/admin/api/users/${user.id}/credit`,
-      { method: "POST", body: { usd: form.usd.value.trim(), note: form.note.value.trim() } });
-    bootstrap.Modal.getInstance($("credit-modal")).hide();
-    showAlert(`${user.email} 的餘額現在是 ${trimPrice(data.balance_usd) || "0"} 美元`, "success");
-    await loadUsers();
+    try {
+      const data = await api(`/admin/api/users/${user.id}/credit`,
+        { method: "POST", body: { usd, note, operation_id: operationId } });
+      pendingCreditOp = null;
+      clearPendingCredit();
+      bootstrap.Modal.getInstance($("credit-modal")).hide();
+      showAlert(`${user.email} 的餘額現在是 ${trimPrice(data.balance_usd) || "0"} 美元`, "success");
+      await loadUsers();
+    } catch (err) {
+      if (err && err.status && err.status >= 400 && err.status < 500) {
+        pendingCreditOp = null;
+        clearPendingCredit();
+        activeCreditOpId = generateOpId();
+        syncCreditOpDisplay(false);
+      } else {
+        // 網路斷線或 5xx 可能已經入帳：保留同一個 operation_id，重試時才不會重複記帳
+        syncCreditOpDisplay(true);
+      }
+      throw err;
+    } finally {
+      creditSubmitting = false;
+      $("credit-submit").disabled = false;
+      $("credit-submit").textContent = "確定調整";
+    }
   });
 });
 
@@ -399,10 +577,219 @@ async function loadRevenue() {
 
 $("revenue-refresh").addEventListener("click", () => guarded(loadRevenue));
 
+// ---------------------------------------------------------------- 異常對帳
+
+const DECISION_LABELS = {
+  confirmed_charged: "確認扣款",
+  partial_refund: "部分退款",
+  full_refund: "全額退款",
+};
+
+let reconPage = 1;
+let reconData = null;
+let reconItem = null;
+let reconSubmitting = false;
+
+function reconQuery() {
+  const params = new URLSearchParams({
+    page: String(reconPage),
+    page_size: "20",
+    status: $("recon-status").value,
+    resolution: $("recon-resolution").value,
+  });
+  const upstream = $("recon-upstream").value.trim();
+  const model = $("recon-model").value.trim();
+  const user = $("recon-user").value.trim();
+  if (upstream) params.set("upstream", upstream);
+  if (model) params.set("model", model);
+  if (user) params.set("user_email", user);
+  return params.toString();
+}
+
+function updateReconUpstreams(upstreams) {
+  const select = $("recon-upstream");
+  const current = select.value;
+  const options = [el("option", { value: "" }, "全部上游"),
+    ...(upstreams || []).map((name) => el("option", { value: name }, name))];
+  select.replaceChildren(...options);
+  if (current && (upstreams || []).includes(current)) select.value = current;
+}
+
+function updateReconRefundPreview() {
+  if (!reconItem) return;
+  const raw = $("recon-net-usd").value.trim();
+  const netMicro = toMicro(raw);
+  const preview = $("recon-refund-preview");
+  if (netMicro === null) {
+    preview.textContent = "請輸入合法的非負美元金額（最多 6 位小數）";
+    preview.className = "form-text text-danger";
+    return;
+  }
+  if (netMicro > reconItem.original_cost_micro) {
+    preview.textContent = `不可超過原收金額 ${trimPrice(reconItem.original_cost_usd) || "0"} 美元`;
+    preview.className = "form-text text-danger";
+    return;
+  }
+  const refund = reconItem.original_cost_micro - netMicro;
+  preview.textContent = `將退回使用者 ${fromMicro(refund)} 美元（${refund} micro）`;
+  preview.className = "form-text text-body-secondary";
+}
+
+function openReconModal(item) {
+  if (!item.resolvable || item.status === "pending") return;
+  reconItem = item;
+  reconSubmitting = false;
+  $("recon-submit").disabled = false;
+  $("recon-submit").textContent = "確定結案";
+  $("recon-usage-id").textContent = item.id;
+  $("recon-modal-user").textContent = `${item.user.email} (#${item.user.id})`;
+  $("recon-modal-status").textContent = item.status + (item.upstream_status ? ` (HTTP ${item.upstream_status})` : "");
+  $("recon-modal-route").textContent = `${item.upstream || "—"} / ${item.model}`;
+  $("recon-modal-amounts").textContent = `原收 ${trimPrice(item.original_cost_usd) || "0"} / 預扣 ${trimPrice(item.hold_usd) || "0"} 美元`;
+  $("recon-modal-ref").textContent = item.supplier_ref || "—";
+  $("recon-net-usd").value = trimPrice(item.original_cost_usd) || "0";
+  $("recon-note").value = "";
+  updateReconRefundPreview();
+  bootstrap.Modal.getOrCreateInstance($("recon-modal")).show();
+}
+
+$("recon-preset-confirm").addEventListener("click", () => {
+  if (!reconItem) return;
+  $("recon-net-usd").value = trimPrice(reconItem.original_cost_usd) || "0";
+  updateReconRefundPreview();
+});
+
+$("recon-preset-partial").addEventListener("click", () => {
+  $("recon-net-usd").focus();
+  $("recon-net-usd").select();
+});
+
+$("recon-preset-full").addEventListener("click", () => {
+  $("recon-net-usd").value = "0";
+  updateReconRefundPreview();
+});
+
+$("recon-net-usd").addEventListener("input", updateReconRefundPreview);
+
+$("recon-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (reconSubmitting || !reconItem) return;
+  const item = reconItem;
+  const netUsd = $("recon-net-usd").value.trim();
+  const note = $("recon-note").value.trim();
+  const netMicro = toMicro(netUsd);
+  if (netMicro === null || netMicro > item.original_cost_micro) {
+    return showAlert("淨實收金額格式錯誤或超過原收金額");
+  }
+  if (!note) return showAlert("請填寫對帳備註");
+
+  reconSubmitting = true;
+  $("recon-submit").disabled = true;
+  $("recon-submit").textContent = "結案中…";
+  guarded(async () => {
+    try {
+      const res = await api(`/admin/api/reconciliation/${item.id}/resolve`,
+        { method: "POST", body: { net_usd: netUsd, note } });
+      bootstrap.Modal.getInstance($("recon-modal")).hide();
+      showAlert(`用量 #${item.id} 已結案（${DECISION_LABELS[res.decision] || res.decision}，退款 ${trimPrice(res.refund_usd) || "0"} 美元）`,
+        "success");
+      await Promise.all([loadReconciliation(), loadOverview()]);
+    } finally {
+      reconSubmitting = false;
+      $("recon-submit").disabled = false;
+      $("recon-submit").textContent = "確定結案";
+    }
+  });
+});
+
+function renderReconciliation(data) {
+  reconData = data;
+  updateReconUpstreams(data.upstreams);
+  const tbody = $("recon-list");
+  $("recon-page-info").textContent = `第 ${data.page} / ${data.total_pages} 頁（共 ${data.total} 筆）`;
+  $("recon-prev").disabled = data.page <= 1;
+  $("recon-next").disabled = data.page >= data.total_pages;
+  if (!data.items.length) return emptyRow(tbody, 10, "沒有符合條件的對帳紀錄");
+
+  tbody.replaceChildren(...data.items.map((item) => {
+    const statusCell = el("td", {},
+      el("span", { class: "badge " + (item.is_long_pending ? "text-bg-secondary" : "text-bg-warning") }, item.status),
+      item.upstream_status ? el("div", { class: "small text-body-secondary" }, `HTTP ${item.upstream_status}`) : null);
+
+    const netRefundCell = item.resolved
+      ? el("td", { class: "text-end font-monospace small" },
+          el("div", {}, trimPrice(item.net_cost_usd) || "0"),
+          el("div", { class: "text-success" }, `退 ${trimPrice(item.refund_usd) || "0"}`))
+      : el("td", { class: "text-end font-monospace small text-body-secondary" }, "—");
+
+    const noteCell = item.resolved
+      ? el("td", { class: "small" },
+          el("div", {}, `${DECISION_LABELS[item.decision] || item.decision}：${item.note || ""}`),
+          item.refund_ledger ? el("div", { class: "text-body-secondary font-monospace" },
+            `帳本 #${item.refund_ledger.id} (+${trimPrice(item.refund_ledger.amount_usd) || "0"})`) : null)
+      : el("td", { class: "small text-body-secondary" }, item.is_long_pending ? `超過 ${data.pending_minutes} 分鐘未結算` : "待對帳");
+
+    const actionCell = item.resolvable
+      ? el("td", { class: "text-end text-nowrap" }, el("button", {
+          class: "btn btn-sm btn-outline-primary", type: "button", onclick: () => openReconModal(item),
+        }, "對帳結案"))
+      : el("td", { class: "text-end small text-body-secondary text-nowrap" },
+          item.status === "pending" ? "進行中（不可結案）" : "已結案");
+
+    return el("tr", {},
+      el("td", { class: "font-monospace" }, item.id),
+      statusCell,
+      el("td", { class: "small" }, el("div", {}, item.user.email), el("div", { class: "text-body-secondary" }, `#${item.user.id}`)),
+      el("td", { class: "small" }, el("div", {}, item.upstream || "—"), el("div", { class: "font-monospace" }, item.model)),
+      el("td", { class: "text-end font-monospace small" },
+        el("div", {}, `預扣 ${trimPrice(item.hold_usd) || "0"}`),
+        el("div", {}, `原收 ${trimPrice(item.original_cost_usd) || "0"}`),
+        item.excess_usd ? el("div", { class: "text-danger" }, `超額未收 ${trimPrice(item.excess_usd)}`) : null,
+        item.upstream_cost_usd !== null ? el("div", { class: "text-body-secondary" }, `上游 ${trimPrice(item.upstream_cost_usd) || "0"}`) : null),
+      netRefundCell,
+      el("td", { class: "small" }, fmtTime(item.created_at)),
+      el("td", { class: "small font-monospace" }, item.supplier_ref || "—"),
+      noteCell,
+      actionCell);
+  }));
+}
+
+async function loadReconciliation() {
+  const data = await api(`/admin/api/reconciliation?${reconQuery()}`);
+  renderReconciliation(data);
+}
+
+$("recon-filters").addEventListener("submit", (event) => {
+  event.preventDefault();
+  reconPage = 1;
+  guarded(loadReconciliation);
+});
+
+for (const id of ["recon-resolution", "recon-status", "recon-upstream"]) {
+  $(id).addEventListener("change", () => {
+    reconPage = 1;
+    guarded(loadReconciliation);
+  });
+}
+
+$("recon-prev").addEventListener("click", () => {
+  if (reconPage > 1) {
+    reconPage -= 1;
+    guarded(loadReconciliation);
+  }
+});
+
+$("recon-next").addEventListener("click", () => {
+  if (reconData && reconPage < reconData.total_pages) {
+    reconPage += 1;
+    guarded(loadReconciliation);
+  }
+});
+
 // ---------------------------------------------------------------- 分頁
 
 const LOADERS = { "#tab-overview": loadOverview, "#tab-revenue": loadRevenue, "#tab-models": loadModels,
-                  "#tab-users": loadUsers };
+                  "#tab-users": loadUsers, "#tab-reconciliation": loadReconciliation };
 for (const button of document.querySelectorAll('[data-bs-toggle="tab"]')) {
   button.addEventListener("shown.bs.tab", () => guarded(LOADERS[button.dataset.bsTarget]));
 }

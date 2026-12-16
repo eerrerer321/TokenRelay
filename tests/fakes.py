@@ -3,6 +3,7 @@
 import asyncio
 import json
 import secrets
+import time
 
 import httpx
 from fastapi import FastAPI, Request
@@ -241,11 +242,16 @@ class FakeUpstreamTransport(httpx.AsyncBaseTransport):
 
 
 class FakeChain:
-    """模擬 BSC 節點的 eth_blockNumber / eth_getLogs。"""
+    """模擬 BSC 節點的 eth_chainId / eth_blockNumber / eth_getBlockByNumber / eth_getLogs。"""
 
     def __init__(self):
+        self.chain_id = 97
         self.head = 0
+        self.head_timestamp: int | None = None  # None = 使用目前 UTC 秒數；可設舊時間戳模擬延遲節點
+        self.unavailable = False  # True = 模擬 RPC HTTP 503 無法連線
+        self.rpc_errors: dict[str, str] = {}  # 指定特定 RPC method 回傳錯誤
         self.logs: list[dict] = []
+        self.get_logs_calls: list[dict] = []
         self.ignore_address_filter = False  # 模擬有問題的 RPC：不照合約地址過濾
         self.native_balance = 0  # 收款地址的 BNB（最小單位）
         self.token_balances: dict[str, int] = {}  # 合約地址（小寫）→ 收款地址的代幣餘額（最小單位）
@@ -265,10 +271,25 @@ class FakeChain:
         return tx_hash
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        if self.unavailable:
+            return httpx.Response(503, text="RPC unavailable")
         payload = json.loads(request.content)
         method = payload["method"]
-        if method == "eth_blockNumber":
+        if method in self.rpc_errors:
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"],
+                                             "error": {"code": -32000, "message": self.rpc_errors[method]}})
+        if method == "eth_chainId":
+            result = hex(self.chain_id)
+        elif method == "eth_blockNumber":
             result = hex(self.head)
+        elif method == "eth_getBlockByNumber":
+            ref = payload["params"][0]
+            num = self.head if ref == "latest" else int(ref, 16)
+            if num > self.head:
+                result = None
+            else:
+                ts = self.head_timestamp if self.head_timestamp is not None else int(time.time())
+                result = {"number": hex(num), "timestamp": hex(ts)}
         elif method == "eth_getBalance":
             result = hex(self.native_balance)
         elif method == "eth_call":  # 只模擬 balanceOf
@@ -276,6 +297,7 @@ class FakeChain:
             result = "0x" + format(self.token_balances.get(call["to"].lower(), 0), "064x")
         elif method == "eth_getLogs":
             flt = payload["params"][0]
+            self.get_logs_calls.append(flt)
             low, high = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
             result = [
                 entry for entry in self.logs

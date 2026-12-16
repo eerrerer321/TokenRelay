@@ -28,6 +28,8 @@
                                  type="button" role="tab">模型與價格</button></li>
     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-users"
                                  type="button" role="tab">使用者</button></li>
+    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-reconciliation"
+                                 type="button" role="tab">異常對帳 <span class="badge text-bg-warning d-none" id="recon-badge"></span></button></li>
   </ul>
 
   <div class="tab-content">
@@ -56,6 +58,7 @@
         <div class="card-body">
           <div class="small text-body-secondary">地址</div>
           <div class="font-monospace text-break mb-3" id="wallet-address">-</div>
+          <div class="small mb-3" id="scan-health"></div>
           <div id="wallet-error" class="alert alert-warning d-none"></div>
           <table class="table table-sm w-auto mb-0">
             <thead><tr><th>幣別</th><th class="text-end">餘額</th></tr></thead>
@@ -141,6 +144,81 @@
         </table>
       </div>
     </section>
+
+    <!-- ============================================================ 異常對帳 -->
+    <section class="tab-pane fade" id="tab-reconciliation" role="tabpanel">
+      <form class="row g-2 align-items-end mb-3" id="recon-filters">
+        <div class="col-6 col-md-2">
+          <label class="form-label small mb-1" for="recon-resolution">處理狀態</label>
+          <select class="form-select form-select-sm" id="recon-resolution">
+            <option value="unresolved" selected>待處理</option>
+            <option value="resolved">已結案</option>
+            <option value="all">全部</option>
+          </select>
+        </div>
+        <div class="col-6 col-md-3">
+          <label class="form-label small mb-1" for="recon-status">請求狀態</label>
+          <select class="form-select form-select-sm" id="recon-status">
+            <option value="all" selected>全部異常／久未結算</option>
+            <option value="upstream_timeout">upstream_timeout（上游逾時）</option>
+            <option value="no_usage">no_usage（沒拿到用量）</option>
+            <option value="abandoned">abandoned（重啟遺留）</option>
+            <option value="interrupted">interrupted（串流中斷）</option>
+            <option value="upstream_broken">upstream_broken（上游斷線）</option>
+            <option value="bad_upstream_response">bad_upstream_response（回應格式錯）</option>
+            <option value="upstream_error_body">upstream_error_body（200 錯誤內文）</option>
+            <option value="error">error（未預期例外）</option>
+            <option value="over_hold">over_hold（超額預扣）</option>
+            <option value="pending">pending（進行中久未結算・僅檢視）</option>
+          </select>
+        </div>
+        <div class="col-6 col-md-2">
+          <label class="form-label small mb-1" for="recon-upstream">上游</label>
+          <select class="form-select form-select-sm" id="recon-upstream">
+            <option value="">全部上游</option>
+          </select>
+        </div>
+        <div class="col-6 col-md-2">
+          <label class="form-label small mb-1" for="recon-model">模型</label>
+          <input class="form-control form-control-sm" id="recon-model" placeholder="模型名稱關鍵字">
+        </div>
+        <div class="col-8 col-md-2">
+          <label class="form-label small mb-1" for="recon-user">使用者</label>
+          <input class="form-control form-control-sm" id="recon-user" placeholder="Email 關鍵字">
+        </div>
+        <div class="col-4 col-md-1 d-grid">
+          <button class="btn btn-sm btn-outline-primary" id="recon-search" type="submit">查詢</button>
+        </div>
+      </form>
+
+      <div class="table-responsive">
+        <table class="table table-sm align-middle">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>狀態</th>
+              <th>使用者</th>
+              <th>上游 / 模型</th>
+              <th class="text-end">預扣 / 原收</th>
+              <th class="text-end">淨實收 / 退款</th>
+              <th>建立時間</th>
+              <th>上游參考號</th>
+              <th>備註 / 退款帳本</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="recon-list"></tbody>
+        </table>
+      </div>
+
+      <div class="d-flex justify-content-between align-items-center mt-2">
+        <div class="small text-body-secondary" id="recon-page-info">-</div>
+        <div class="btn-group btn-group-sm">
+          <button class="btn btn-outline-secondary" id="recon-prev" type="button">上一頁</button>
+          <button class="btn btn-outline-secondary" id="recon-next" type="button">下一頁</button>
+        </div>
+      </div>
+    </section>
   </div>
 </main>
 
@@ -190,7 +268,9 @@
             <div class="form-text" id="f-fetch-hint"></div>
           </div>
 
-          <div class="col-12" data-kinds="chat embedding speech"><hr class="my-1"><h3 class="h6 mb-0">進價（上游收你的錢，只用來算利潤和倍數）</h3></div>
+          <div class="col-12"><hr class="my-1"><h3 class="h6 mb-0">進價（用於每日預算、利潤和倍數）</h3></div>
+          <div class="col-md-6" data-kinds="image"><label class="form-label" for="f-cost-image">每張最高進價（美元）</label>
+            <input class="form-control" id="f-cost-image" name="cost_image_price" inputmode="decimal"></div>
           <div class="col-4" data-kinds="chat embedding speech"><label class="form-label" for="f-cost-in">輸入</label>
             <input class="form-control" id="f-cost-in" name="cost_input_price" inputmode="decimal"></div>
           <div class="col-4" data-kinds="chat"><label class="form-label" for="f-cost-cached">快取命中的輸入</label>
@@ -198,7 +278,7 @@
           <div class="col-4" data-kinds="chat"><label class="form-label" for="f-cost-out">輸出</label>
             <input class="form-control" id="f-cost-out" name="cost_output_price" inputmode="decimal"></div>
 
-          <div class="col-12" data-kinds="chat embedding speech">
+          <div class="col-12">
             <div class="input-group">
               <span class="input-group-text">售價 = 進價 ×</span>
               <input class="form-control" id="f-multiplier" inputmode="decimal" value="1.2">
@@ -276,10 +356,53 @@
           <label class="form-label" for="credit-note">備註（會寫進帳本）</label>
           <input class="form-control" id="credit-note" name="note" maxlength="64" value="admin">
         </div>
+        <div class="small text-body-secondary">
+          操作編號：<code id="credit-op-id">-</code>
+          <span class="text-warning-emphasis ms-2 d-none" id="credit-retry-hint">重試沿用同一操作編號，避免重複入帳</span>
+        </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
-        <button type="submit" class="btn btn-primary">確定調整</button>
+        <button type="submit" class="btn btn-primary" id="credit-submit">確定調整</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ============================================================ 異常對帳結案 -->
+<div class="modal fade" id="recon-modal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <form class="modal-content" id="recon-form">
+      <div class="modal-header">
+        <h2 class="modal-title h5">異常對帳結案 #<span id="recon-usage-id">-</span></h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="關閉"></button>
+      </div>
+      <div class="modal-body">
+        <dl class="row small mb-3">
+          <dt class="col-4">使用者</dt><dd class="col-8" id="recon-modal-user">-</dd>
+          <dt class="col-4">狀態</dt><dd class="col-8" id="recon-modal-status">-</dd>
+          <dt class="col-4">上游 / 模型</dt><dd class="col-8" id="recon-modal-route">-</dd>
+          <dt class="col-4">原收 / 預扣</dt><dd class="col-8 font-monospace" id="recon-modal-amounts">-</dd>
+          <dt class="col-4">上游參考號</dt><dd class="col-8 font-monospace" id="recon-modal-ref">-</dd>
+        </dl>
+        <div class="btn-group btn-group-sm w-100 mb-3" role="group" aria-label="快捷選項">
+          <button type="button" class="btn btn-outline-secondary" id="recon-preset-confirm">確認扣款（不退款）</button>
+          <button type="button" class="btn btn-outline-primary" id="recon-preset-partial">部分退款</button>
+          <button type="button" class="btn btn-outline-success" id="recon-preset-full">全額退款</button>
+        </div>
+        <div class="mb-3">
+          <label class="form-label" for="recon-net-usd">淨實收金額（美元，0 到原收金額）</label>
+          <input class="form-control font-monospace" id="recon-net-usd" name="net_usd" inputmode="decimal" required maxlength="32">
+          <div class="form-text" id="recon-refund-preview">退款金額：-</div>
+        </div>
+        <div class="mb-3">
+          <label class="form-label" for="recon-note">對帳備註（必填，會永久保存）</label>
+          <input class="form-control" id="recon-note" name="note" required maxlength="255" placeholder="例如：已核對上游帳單，上游未扣款">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+        <button type="submit" class="btn btn-primary" id="recon-submit">確定結案</button>
       </div>
     </form>
   </div>

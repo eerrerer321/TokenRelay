@@ -1,7 +1,13 @@
 """帳號：註冊門檻、登入、API key 生命週期、越權存取。"""
 
-import httpx
+import asyncio
+import threading
 
+import httpx
+from sqlalchemy import select
+
+from app import accounts
+from app.models import PasswordReset, User, WebSession
 from tests.conftest import INVITE, auth
 
 
@@ -227,3 +233,164 @@ async def test_model_list_says_which_tools_can_use_each_model(h):
     rows = {m["name"]: m for m in (await h.client.get("/api/models", headers=auth(token))).json()}
     assert {name: (m["responses"], m["messages"]) for name, m in rows.items()} == {
         "full": (True, True), "chat-only": (False, False), "embed": (False, False)}
+
+
+# ---------------------------------------------------------------- 重設密碼作廢與併發安全
+
+
+def mail_reset_token(message) -> str:
+    link = next(line for line in message.get_content().splitlines() if line.startswith("https://r.test/#reset/"))
+    return link.rsplit("/", 1)[1]
+
+
+async def staff_reset_token(app, user_id: int) -> str:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000") as admin:
+        r = await admin.post(f"/admin/api/users/{user_id}/reset-link", headers={"X-Admin-Request": "1"})
+    assert r.status_code == 200, r.text
+    return r.json()["link"].rsplit("/", 1)[1]
+
+
+async def user_id_of(h, email: str) -> int:
+    async with h.sm() as s:
+        return (await s.execute(select(User.id).where(User.email == email))).scalar_one()
+
+
+async def test_password_reset_invalidates_all_previous_links_for_account(h):
+    sent = enable_mail(h)
+    alice_session = await h.register_login("alice@example.com", "old-password-1")
+    bob_session = await h.register_login("bob@example.com", "bob-password-1")
+    alice_id = await user_id_of(h, "alice@example.com")
+
+    assert (await forgot(h.client, "alice@example.com")).status_code == 204
+    assert (await forgot(h.client, "alice@example.com")).status_code == 204
+    staff_token_1 = await staff_reset_token(h.app, alice_id)
+    assert (await forgot(h.client, "bob@example.com")).status_code == 204
+
+    mail_token_1 = mail_reset_token(sent[0])
+    mail_token_2 = mail_reset_token(sent[1])
+    bob_token = mail_reset_token(sent[2])
+
+    # 用寄信連結 1 重設成功後：所有先前發出的寄信連結與站長連結都必須失效
+    r = await h.client.post("/api/password-reset", json={"token": mail_token_1, "password": "new-password-1"})
+    assert r.status_code == 204
+    assert (await h.client.get("/api/me", headers=auth(alice_session))).status_code == 401
+
+    for idx, stale_token in enumerate((mail_token_1, mail_token_2, staff_token_1)):
+        transport = httpx.ASGITransport(app=h.app, client=(f"10.0.0.{idx + 1}", 1234))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as other:
+            res = await other.post("/api/password-reset", json={"token": stale_token, "password": "x" * 12})
+            assert res.status_code == 400
+
+    async with h.sm() as s:
+        unused = (await s.execute(
+            select(PasswordReset.id).where(PasswordReset.user_id == alice_id, PasswordReset.used_at.is_(None))
+        )).all()
+        assert unused == []
+
+    # 不能影響其他使用者的重設連結
+    assert (await h.client.post("/api/password-reset", json={"token": bob_token, "password": "bob-new-pass-1"})).status_code == 204
+    assert (await h.client.get("/api/me", headers=auth(bob_session))).status_code == 401
+
+    # 反向驗證：用站長連結重設成功，也會作廢先前發出的寄信連結
+    assert (await forgot(h.client, "alice@example.com")).status_code == 204
+    mail_token_3 = mail_reset_token(sent[3])
+    staff_token_2 = await staff_reset_token(h.app, alice_id)
+    assert (await h.client.post("/api/password-reset", json={"token": staff_token_2, "password": "new-password-2"})).status_code == 204
+    assert (await h.client.post("/api/password-reset", json={"token": mail_token_3, "password": "x" * 12})).status_code == 400
+    assert (await login(h.client, "alice@example.com", "new-password-2")).status_code == 200
+
+
+async def test_concurrent_resets_with_different_tokens_allow_only_one(h):
+    sent = enable_mail(h)
+    old_session = await h.register_login("alice@example.com", "old-password-1")
+    alice_id = await user_id_of(h, "alice@example.com")
+    assert (await forgot(h.client, "alice@example.com")).status_code == 204
+    mail_token = mail_reset_token(sent[0])
+    staff_token = await staff_reset_token(h.app, alice_id)
+
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=h.app, client=("10.0.1.1", 1234)), base_url="http://test") as c1,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=h.app, client=("10.0.1.2", 1234)), base_url="http://test") as c2,
+    ):
+        r1, r2 = await asyncio.gather(
+            c1.post("/api/password-reset", json={"token": mail_token, "password": "winner-mail-pw"}),
+            c2.post("/api/password-reset", json={"token": staff_token, "password": "winner-staff-pw"}),
+        )
+
+    assert sorted([r1.status_code, r2.status_code]) == [204, 400]
+    assert (await h.client.get("/api/me", headers=auth(old_session))).status_code == 401
+    winning_pw = "winner-mail-pw" if r1.status_code == 204 else "winner-staff-pw"
+    losing_pw = "winner-staff-pw" if r1.status_code == 204 else "winner-mail-pw"
+    assert (await login(h.client, "alice@example.com", winning_pw)).status_code == 200
+    assert (await login(h.client, "alice@example.com", losing_pw)).status_code == 401
+    async with h.sm() as s:
+        unused = (await s.execute(
+            select(PasswordReset.id).where(PasswordReset.user_id == alice_id, PasswordReset.used_at.is_(None))
+        )).all()
+        assert unused == []
+
+
+async def test_concurrent_resets_with_same_token_allow_only_one(h):
+    sent = enable_mail(h)
+    old_session = await h.register_login("alice@example.com", "old-password-1")
+    assert (await forgot(h.client, "alice@example.com")).status_code == 204
+    mail_token = mail_reset_token(sent[0])
+
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=h.app, client=("10.0.2.1", 1234)), base_url="http://test") as c1,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=h.app, client=("10.0.2.2", 1234)), base_url="http://test") as c2,
+    ):
+        r1, r2 = await asyncio.gather(
+            c1.post("/api/password-reset", json={"token": mail_token, "password": "new-password-1"}),
+            c2.post("/api/password-reset", json={"token": mail_token, "password": "new-password-2"}),
+        )
+
+    assert sorted([r1.status_code, r2.status_code]) == [204, 400]
+    assert (await h.client.get("/api/me", headers=auth(old_session))).status_code == 401
+
+
+async def test_login_verified_with_old_hash_cannot_create_session_after_concurrent_reset(h, monkeypatch):
+    sent = enable_mail(h)
+    old_session = await h.register_login("alice@example.com", "old-password-1")
+    assert (await h.client.post("/api/logout", headers=auth(old_session))).status_code == 204
+    alice_id = await user_id_of(h, "alice@example.com")
+    assert (await forgot(h.client, "alice@example.com")).status_code == 204
+    mail_token = mail_reset_token(sent[0])
+
+    verify_started = threading.Event()
+    reset_done = threading.Event()
+    real_verify = accounts.verify_password
+
+    def paused_verify(password: str, stored: str) -> bool:
+        ok = real_verify(password, stored)
+        if password == "old-password-1":
+            verify_started.set()
+            assert reset_done.wait(timeout=5)
+        return ok
+
+    monkeypatch.setattr(accounts, "verify_password", paused_verify)
+
+    login_task = asyncio.create_task(login(h.client, "alice@example.com", "old-password-1"))
+    try:
+        for _ in range(500):
+            if verify_started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert verify_started.is_set()
+
+        r_reset = await h.client.post("/api/password-reset", json={"token": mail_token, "password": "new-password-2"})
+        assert r_reset.status_code == 204
+    finally:
+        reset_done.set()
+
+    r_login = await login_task
+    assert r_login.status_code == 401
+    assert "token" not in r_login.json()
+
+    async with h.sm() as s:
+        sessions = (await s.execute(select(WebSession.id).where(WebSession.user_id == alice_id))).all()
+        assert sessions == []
+
+    r_new = await login(h.client, "alice@example.com", "new-password-2")
+    assert r_new.status_code == 200
+    assert (await h.client.get("/api/me", headers=auth(r_new.json()["token"]))).status_code == 200

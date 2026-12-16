@@ -1,17 +1,43 @@
-"""資料庫備份：內容完整、只留最新幾份、不支援的資料庫要說清楚。"""
+"""資料庫備份：內容完整、只留最新幾份、同秒撞名、失敗不殘留、CLI 檢查與 PostgreSQL 安全處理。"""
 
+from __future__ import annotations
+
+import shutil
 import sqlite3
+import subprocess
 from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import create_engine
 
-from app.backup import backup_sqlite
+import app.cli as cli_mod
+import app.models  # noqa: F401
+from app.backup import PROJECT_REQUIRED_TABLES, backup_postgres, backup_sqlite
+from app.db import Base
 
 
-def make_db(path, rows):
+def make_db(path: Path, rows: list[int]) -> None:
     with sqlite3.connect(path) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS t (v INTEGER)")
         conn.executemany("INSERT INTO t VALUES (?)", [(r,) for r in rows])
+    conn.close()
+
+
+def make_project_db(path: Path, *, with_user: bool = True) -> None:
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    with sqlite3.connect(path) as conn:
+        if with_user:
+            conn.execute(
+                "INSERT INTO users (email, password_hash, balance_micro, created_at) "
+                "VALUES ('alice@example.com', 'hash', 0, '2026-01-01 00:00:00')"
+            )
+        conn.commit()
     conn.close()
 
 
@@ -39,3 +65,275 @@ def test_backup_copies_data_and_keeps_newest(tmp_path):
 def test_backup_explains_what_it_cannot_do(tmp_path, url, message):
     with pytest.raises(ValueError, match=message):
         backup_sqlite(url, tmp_path, keep=3)
+
+
+def test_backup_same_second_collision_and_rotation(tmp_path):
+    db = tmp_path / "relay.db"
+    make_db(db, [1])
+    url = f"sqlite+aiosqlite:///{db.as_posix()}"
+    out = tmp_path / "backups"
+    t0 = datetime(2026, 11, 1, 4, 0, 0)
+    t1 = datetime(2026, 11, 1, 4, 0, 1)
+
+    first = backup_sqlite(url, out, keep=2, now=t0)
+    second = backup_sqlite(url, out, keep=2, now=t0)
+    third = backup_sqlite(url, out, keep=2, now=t1)
+
+    assert first.name == "relay-20261101-040000.db"
+    assert second.name == "relay-20261101-040000_01.db"
+    assert third.name == "relay-20261101-040001.db"
+    assert not first.exists()
+    assert sorted(p.name for p in out.iterdir()) == [second.name, third.name]
+
+
+def test_backup_failed_copy_leaves_no_db_and_keeps_existing(tmp_path, monkeypatch):
+    db = tmp_path / "relay.db"
+    make_db(db, [1, 2])
+    url = f"sqlite+aiosqlite:///{db.as_posix()}"
+    out = tmp_path / "backups"
+    b1 = backup_sqlite(url, out, keep=2, now=datetime(2026, 11, 1, 4, 0, 0))
+    b2 = backup_sqlite(url, out, keep=2, now=datetime(2026, 11, 2, 4, 0, 0))
+
+    real_connect = sqlite3.connect
+
+    class _FailingSource:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, *args, **kwargs):
+            return self._conn.execute(*args, **kwargs)
+
+        def backup(self, _target):
+            raise sqlite3.OperationalError("simulated disk full")
+
+        def close(self):
+            self._conn.close()
+
+    def fake_connect(database, *args, **kwargs):
+        conn = real_connect(database, *args, **kwargs)
+        if isinstance(database, str) and "mode=ro" in database:
+            return _FailingSource(conn)
+        return conn
+
+    monkeypatch.setattr("app.backup.sqlite3.connect", fake_connect)
+    with pytest.raises(ValueError, match="SQLite 備份失敗"):
+        backup_sqlite(url, out, keep=2, now=datetime(2026, 11, 3, 4, 0, 0))
+
+    assert sorted(p.name for p in out.iterdir()) == [b1.name, b2.name]
+
+
+def test_backup_destination_validation_failure_never_promotes(tmp_path, monkeypatch):
+    db = tmp_path / "relay.db"
+    make_db(db, [1])
+    url = f"sqlite+aiosqlite:///{db.as_posix()}"
+    out = tmp_path / "backups"
+    b1 = backup_sqlite(url, out, keep=1, now=datetime(2026, 11, 1, 4, 0, 0))
+
+    import app.backup as backup_mod
+
+    real_validate = backup_mod._validate_sqlite_connection
+
+    def fake_validate(conn, **kwargs):
+        if kwargs.get("label") == "備份資料庫":
+            raise ValueError("模擬目標完整性失敗")
+        return real_validate(conn, **kwargs)
+
+    monkeypatch.setattr(backup_mod, "_validate_sqlite_connection", fake_validate)
+    with pytest.raises(ValueError, match="模擬目標完整性失敗"):
+        backup_sqlite(url, out, keep=1, now=datetime(2026, 11, 2, 4, 0, 0))
+
+    assert [p.name for p in out.iterdir()] == [b1.name]
+
+
+def test_backup_rejects_corrupt_and_empty_db(tmp_path):
+    out = tmp_path / "backups"
+
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"this is definitely not a sqlite database file")
+    with pytest.raises(ValueError):
+        backup_sqlite(f"sqlite+aiosqlite:///{corrupt.as_posix()}", out, keep=3)
+
+    empty_file = tmp_path / "zero.db"
+    empty_file.write_bytes(b"")
+    with pytest.raises(ValueError, match="空的"):
+        backup_sqlite(f"sqlite+aiosqlite:///{empty_file.as_posix()}", out, keep=3)
+
+    no_tables = tmp_path / "notables.db"
+    with sqlite3.connect(no_tables) as conn:
+        conn.execute("CREATE TABLE temp_drop (x INT)")
+        conn.execute("DROP TABLE temp_drop")
+    conn.close()
+    with pytest.raises(ValueError, match="沒有任何資料表"):
+        backup_sqlite(f"sqlite+aiosqlite:///{no_tables.as_posix()}", out, keep=3)
+
+    assert not out.exists() or list(out.iterdir()) == []
+
+
+def test_backup_readonly_source_succeeds(tmp_path):
+    db = tmp_path / "readonly.db"
+    make_db(db, [42])
+    out = tmp_path / "backups"
+    db.chmod(0o444)
+    try:
+        dest = backup_sqlite(f"sqlite+aiosqlite:///{db.as_posix()}", out, keep=2)
+    finally:
+        db.chmod(0o644)
+
+    with sqlite3.connect(dest) as conn:
+        assert [r[0] for r in conn.execute("SELECT v FROM t")] == [42]
+    conn.close()
+
+
+async def test_cli_backup_missing_db_does_not_create_tables(tmp_path, monkeypatch):
+    missing = tmp_path / "missing.db"
+    out = tmp_path / "backups"
+    called = False
+
+    async def fail_create_tables(_engine):
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(cli_mod, "create_tables", fail_create_tables)
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: SimpleNamespace(database_url=f"sqlite+aiosqlite:///{missing.as_posix()}"))
+
+    args = cli_mod.build_parser().parse_args(["backup", "--dir", str(out)])
+    with pytest.raises(SystemExit) as exc:
+        await cli_mod._run(args)
+    assert exc.value.code != 0
+    assert not called
+    assert not missing.exists()
+    assert not out.exists() or list(out.iterdir()) == []
+
+
+async def test_cli_backup_corrupt_and_schema_and_empty_users(tmp_path, monkeypatch):
+    out = tmp_path / "backups"
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"corrupt")
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: SimpleNamespace(database_url=f"sqlite+aiosqlite:///{corrupt.as_posix()}"))
+    with pytest.raises(SystemExit):
+        await cli_mod._run(cli_mod.build_parser().parse_args(["backup", "--dir", str(out)]))
+
+    non_project = tmp_path / "non_project.db"
+    make_db(non_project, [1])
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: SimpleNamespace(database_url=f"sqlite+aiosqlite:///{non_project.as_posix()}"))
+    with pytest.raises(SystemExit, match="缺少必要資料表"):
+        await cli_mod._run(cli_mod.build_parser().parse_args(["backup", "--dir", str(out)]))
+
+    empty_users_db = tmp_path / "empty_users.db"
+    make_project_db(empty_users_db, with_user=False)
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: SimpleNamespace(database_url=f"sqlite+aiosqlite:///{empty_users_db.as_posix()}"))
+    with pytest.raises(SystemExit, match="users"):
+        await cli_mod._run(cli_mod.build_parser().parse_args(["backup", "--dir", str(out)]))
+
+    await cli_mod._run(cli_mod.build_parser().parse_args(["backup", "--dir", str(out), "--allow-empty-users"]))
+    assert len(list(out.glob("relay-*.db"))) == 1
+
+
+async def test_cli_backup_failure_and_success(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "relay.db"
+    make_project_db(db, with_user=True)
+    out = tmp_path / "backups"
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: SimpleNamespace(database_url=f"sqlite+aiosqlite:///{db.as_posix()}"))
+
+    async def fail_create_tables(_engine):
+        raise AssertionError("backup 不應呼叫 create_tables")
+
+    monkeypatch.setattr(cli_mod, "create_tables", fail_create_tables)
+
+    await cli_mod._run(cli_mod.build_parser().parse_args(["backup", "--dir", str(out), "--keep", "3"]))
+    captured = capsys.readouterr()
+    assert "已備份到" in captured.out
+    files = list(out.glob("relay-*.db"))
+    assert len(files) == 1
+    with sqlite3.connect(files[0]) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert conn.execute("SELECT email FROM users").fetchall() == [("alice@example.com",)]
+    conn.close()
+
+    # keep=0 失敗時不可刪除現有備份
+    with pytest.raises(SystemExit):
+        await cli_mod._run(cli_mod.build_parser().parse_args(["backup", "--dir", str(out), "--keep", "0"]))
+    assert list(out.glob("relay-*.db")) == files
+
+
+def test_postgres_backup_missing_tools_never_leaks_secret(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(ValueError) as exc:
+        backup_postgres("postgresql+asyncpg://alice:supersecret@db.internal:5432/relay", tmp_path, keep=3)
+    msg = str(exc.value)
+    assert "pg_dump" in msg
+    assert "supersecret" not in msg
+
+
+def test_postgres_backup_success_and_rotation_without_cli_credentials(tmp_path, monkeypatch):
+    out = tmp_path / "pg_backups"
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("pg_dump", "pg_restore") else None)
+
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    toc_lines = "\n".join(f"1; 1259 100 TABLE public {t} alice" for t in PROJECT_REQUIRED_TABLES)
+
+    def fake_run(cmd, *, env, capture_output, text, check):
+        calls.append((cmd, env))
+        joined = " ".join(cmd)
+        assert "supersecret" not in joined
+        assert env.get("PGPASSWORD") == "supersecret"
+        assert env.get("PGDATABASE") == "relay"
+        if cmd[0].endswith("pg_dump"):
+            out_file = Path(cmd[cmd.index("--file") + 1])
+            out_file.write_bytes(b"PGDMP-FAKE-CONTENT")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0].endswith("pg_restore"):
+            return subprocess.CompletedProcess(cmd, 0, stdout=toc_lines, stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    url = "postgresql+asyncpg://alice:supersecret@db.internal:5432/relay"
+    p1 = backup_postgres(
+        url,
+        out,
+        keep=1,
+        now=datetime(2026, 11, 1, 4, 0, 0),
+        required_tables=PROJECT_REQUIRED_TABLES,
+    )
+    p2 = backup_postgres(
+        url,
+        out,
+        keep=1,
+        now=datetime(2026, 11, 2, 4, 0, 0),
+        required_tables=PROJECT_REQUIRED_TABLES,
+    )
+    assert not p1.exists()
+    assert [p.name for p in out.iterdir()] == [p2.name]
+    assert len(calls) == 4
+
+
+def test_postgres_backup_failure_scrubs_secret_and_keeps_existing(tmp_path, monkeypatch):
+    out = tmp_path / "pg_backups"
+    out.mkdir()
+    existing = out / "relay-20261101-040000.dump"
+    existing.write_bytes(b"good-dump")
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("pg_dump", "pg_restore") else None)
+
+    def fake_run(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="fatal for password supersecret")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(ValueError) as exc:
+        backup_postgres("postgresql+asyncpg://alice:supersecret@db.internal:5432/relay", out, keep=1)
+    assert "supersecret" not in str(exc.value)
+    assert [p.name for p in out.iterdir()] == [existing.name]
+
+
+async def test_cli_backup_postgres_dispatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setattr(
+        cli_mod,
+        "get_settings",
+        lambda: SimpleNamespace(database_url="postgresql+asyncpg://alice:supersecret@localhost/relay"),
+    )
+    args = cli_mod.build_parser().parse_args(["backup", "--dir", str(tmp_path / "b")])
+    with pytest.raises(SystemExit) as exc:
+        await cli_mod._run(args)
+    assert exc.value.code != 0
+    assert "supersecret" not in str(exc.value)
+    assert "pg_dump" in str(exc.value)

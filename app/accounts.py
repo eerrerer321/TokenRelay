@@ -116,17 +116,25 @@ async def login(body: LoginIn, request: Request):
     # 不管帳號存不存在都一樣計數，回應才不會洩漏「這個 email 有沒有註冊」
     check_not_locked(request, *keys)
     async with sm() as session:
-        user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    stored = user.password_hash if user else DUMMY_PASSWORD_HASH
+        row = (await session.execute(select(User.id, User.password_hash).where(User.email == email))).first()
+    stored = row.password_hash if row else DUMMY_PASSWORD_HASH
     ok = await anyio.to_thread.run_sync(verify_password, body.password, stored)
-    if user is None or not ok:
+    if row is None or not ok:
         guard.record_failure(*keys)
         raise HTTPException(401, "email 或密碼錯誤")
-    guard.reset(keys[1])  # 本人登入成功，之前打錯的次數不再累計；IP 的不清（攻擊者可以用自己的帳號登入來洗掉）
     token = new_session_token()
     expires_at = utcnow() + timedelta(hours=request.app.state.settings.session_ttl_hours)
     async with sm.begin() as session:
-        session.add(WebSession(user_id=user.id, token_hash=sha256_hex(token), expires_at=expires_at))
+        # 用 FOR SHARE 鎖住使用者列直到建好 session：若同時有重設密碼（FOR UPDATE）正在改密碼，
+        # 兩邊會排隊；重設先提交時，這裡會讀到新雜湊並拒絕用舊密碼建立 session。
+        current_hash = (await session.execute(
+            select(User.password_hash).where(User.id == row.id).with_for_update(read=True)
+        )).scalar_one_or_none()
+        if current_hash is None or not hmac.compare_digest(current_hash, stored):
+            guard.record_failure(*keys)
+            raise HTTPException(401, "email 或密碼錯誤")
+        session.add(WebSession(user_id=row.id, token_hash=sha256_hex(token), expires_at=expires_at))
+    guard.reset(keys[1])  # 本人登入成功，之前打錯的次數不再累計；IP 的不清（攻擊者可以用自己的帳號登入來洗掉）
     return {"token": token, "expires_at": iso_utc(expires_at)}
 
 
@@ -163,7 +171,7 @@ async def _send_reset_mail(state, user_id: int, to: str, link: str) -> None:
     try:
         await anyio.to_thread.run_sync(state.send_mail, message)
     except Exception:  # 寄信失敗不影響網站其他功能；記下來讓站長查（例如 SMTP 密碼錯）
-        log.exception("寄重設密碼信失敗（user %s）", user_id)
+        log.error("寄重設密碼信失敗（user %s）", user_id)
 
 
 @router.post("/password-forgot", status_code=204)
@@ -186,7 +194,9 @@ async def forgot_password(body: PasswordForgotIn, request: Request, background: 
     state.forgot_ip_guard.record_failure(ip_key)
     state.forgot_email_guard.record_failure(email_key)
     async with state.sessionmaker.begin() as session:
-        user_id = (await session.execute(select(User.id).where(User.email == email))).scalar_one_or_none()
+        user_id = (await session.execute(
+            select(User.id).where(User.email == email).with_for_update()
+        )).scalar_one_or_none()
         if user_id is None:
             return
         token = create_password_reset(session, user_id)
@@ -195,29 +205,53 @@ async def forgot_password(body: PasswordForgotIn, request: Request, background: 
 
 @router.post("/password-reset", status_code=204)
 async def reset_password(body: PasswordResetIn, request: Request):
-    """用重設連結（寄到信箱的，或站長給的）設定新密碼。成功後這個帳號所有登入狀態都失效（被盜用的也一起踢掉）。"""
+    """用重設連結（寄到信箱的，或站長給的）設定新密碼。成功後這個帳號所有登入狀態與先前發出的重設連結都會失效。"""
     guard = request.app.state.login_guard
     ip_key = f"ip:{client_ip(request)}"
     check_not_locked(request, ip_key)  # 擋一直猜連結
     password_hash = await anyio.to_thread.run_sync(hash_password, body.password)
+    token_hash = sha256_hex(body.token)
     now = utcnow()
     async with request.app.state.sessionmaker.begin() as session:
         row = (await session.execute(
             select(PasswordReset.id, PasswordReset.user_id)
-            .where(PasswordReset.token_hash == sha256_hex(body.token), PasswordReset.used_at.is_(None),
+            .where(PasswordReset.token_hash == token_hash, PasswordReset.used_at.is_(None),
                    PasswordReset.expires_at > now)
         )).first()
-        # 「還沒用過才標記」是同一句 SQL：同一個連結同時送兩次，只有一次會成功
-        used = row and (await session.execute(
-            update(PasswordReset).where(PasswordReset.id == row.id, PasswordReset.used_at.is_(None))
+        if row is None:
+            guard.record_failure(ip_key)
+            raise HTTPException(400, "連結無效、已經用過或已過期，請重新申請")
+        # 先鎖住使用者這列，再檢查並消費 token、作廢同帳號其他所有重設連結：
+        # 兩個不同 token 同時送出時會依序排隊，不會在 PostgreSQL 上因為鎖定順序相反造成死結。
+        email = (await session.execute(
+            select(User.email).where(User.id == row.user_id).with_for_update()
+        )).scalar_one_or_none()
+        used = email is not None and (await session.execute(
+            update(PasswordReset)
+            .where(PasswordReset.id == row.id, PasswordReset.used_at.is_(None), PasswordReset.expires_at > now)
             .values(used_at=now)
+            .execution_options(synchronize_session=False)
         )).rowcount == 1
         if not used:
             guard.record_failure(ip_key)
             raise HTTPException(400, "連結無效、已經用過或已過期，請重新申請")
-        await session.execute(update(User).where(User.id == row.user_id).values(password_hash=password_hash))
-        await session.execute(delete(WebSession).where(WebSession.user_id == row.user_id))
-        email = (await session.execute(select(User.email).where(User.id == row.user_id))).scalar_one()
+        await session.execute(
+            update(PasswordReset)
+            .where(PasswordReset.user_id == row.user_id, PasswordReset.used_at.is_(None))
+            .values(used_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        await session.execute(
+            update(User)
+            .where(User.id == row.user_id)
+            .values(password_hash=password_hash)
+            .execution_options(synchronize_session=False)
+        )
+        await session.execute(
+            delete(WebSession)
+            .where(WebSession.user_id == row.user_id)
+            .execution_options(synchronize_session=False)
+        )
     guard.reset(f"email:{email}")  # 被別人故意打錯而鎖住的帳號，重設後就能馬上登入
 
 
@@ -303,17 +337,22 @@ async def list_model_prices(request: Request, _user: User = Depends(current_user
 
 @router.get("/usage")
 async def list_usage(request: Request, limit: int = 50, user: User = Depends(current_user)):
+    from app.reconciliation import UsageResolution
+
     limit = max(1, min(limit, 200))
     async with request.app.state.sessionmaker() as session:
         rows = (await session.execute(
-            select(UsageLog).where(UsageLog.user_id == user.id).order_by(UsageLog.id.desc()).limit(limit)
-        )).scalars().all()
+            select(UsageLog, UsageResolution.refund_micro)
+            .outerjoin(UsageResolution, UsageResolution.usage_id == UsageLog.id)
+            .where(UsageLog.user_id == user.id).order_by(UsageLog.id.desc()).limit(limit)
+        )).all()
     return [
-        {"id": u.id, "model": u.model, "stream": u.stream, "status": u.status,
+        {"id": u.id, "model": u.model, "stream": u.stream,
+         "status": u.status if refund is None else ("refunded" if refund else "reviewed"),
          "prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens,
          "hold_usd": format_usd(u.hold_micro), "cost_usd": format_usd(u.cost_micro),
          "created_at": iso_utc(u.created_at)}
-        for u in rows
+        for u, refund in rows
     ]
 
 

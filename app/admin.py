@@ -9,6 +9,7 @@
 不符合的一律回 404，不承認後台存在。
 """
 
+import logging
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
@@ -21,11 +22,28 @@ from sqlalchemy import and_, case, func, select
 
 from app import config_edit
 from app.accounts import RESET_TTL, create_password_reset, iso_utc, reset_link
-from app.billing import change_balance, format_usd, usd_to_micro
+from app.billing import format_usd, usd_to_micro
+from app.chain import RpcError
 from app.config import _MODEL_KEYS, ConfigError, Settings
 from app.db import taiwan_day_start, utcnow
 from app.models import UsageLog, User
+from app.reconciliation import (
+    DEFAULT_LONG_PENDING_MINUTES,
+    REVIEW_STATUSES,
+    UsageResolution,
+    AlreadyResolvedError,
+    OperationConflictError,
+    ResolutionStateError,
+    UsageNotFoundError,
+    UserNotFoundError,
+    adjust_balance,
+    count_unresolved_reviews,
+    list_review_queue,
+    resolve_usage,
+)
 from app.security import WEB_SECURITY_HEADERS
+
+log = logging.getLogger("admin")
 
 ADMIN_STATIC = Path(__file__).parent / "admin_static"
 ADMIN_FILES = {"admin.html": "text/html", "admin.js": "text/javascript"}
@@ -77,6 +95,19 @@ def _file(name: str) -> FileResponse:
 # ---------------------------------------------------------------- 總覽
 
 
+def _sanitize_wallet_error(exc: Exception) -> str:
+    """區塊鏈 RPC 錯誤可能夾帶含 API key 的節點網址或原始回應，只回傳安全的分類訊息。"""
+    if isinstance(exc, httpx.TimeoutException):
+        return "連線區塊鏈節點逾時，請稍後再試"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"區塊鏈節點回應 HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx.HTTPError):
+        return f"無法連線到區塊鏈節點（{type(exc).__name__}）"
+    if isinstance(exc, RpcError):
+        return "區塊鏈節點回傳錯誤，請檢查設定或稍後再試"
+    return f"無法取得錢包餘額（{type(exc).__name__}）"
+
+
 @router.get("/api/overview")
 async def overview(request: Request):
     state = request.app.state
@@ -87,17 +118,25 @@ async def overview(request: Request):
         )).one()
         revenue, requests = (await session.execute(
             select(func.coalesce(func.sum(UsageLog.cost_micro), 0), func.count())
-            .where(UsageLog.created_at >= since, UsageLog.status != "pending")
+            .outerjoin(UsageResolution, UsageResolution.usage_id == UsageLog.id)
+            .where(UsageLog.created_at >= since, UsageLog.status != "pending",
+                   UsageLog.status.not_in(REVIEW_STATUSES) | UsageResolution.usage_id.is_not(None))
         )).one()
+        unresolved_reviews = await count_unresolved_reviews(session)
     wallet, wallet_error = None, None
     if state.watcher is not None:
         try:
             wallet = await state.watcher.wallet_balances()
-        except Exception as exc:  # RPC 掛掉不該讓整個後台打不開
-            wallet_error = str(exc)[:300]
+        except Exception as exc:  # RPC 掛掉不該讓整個後台打不開；不把網址或原始錯誤傳給前端
+            log.warning("查詢錢包餘額失敗（%s）", type(exc).__name__)
+            wallet_error = _sanitize_wallet_error(exc)
     settings: Settings = state.settings
     return {"users": users, "owed_usd": format_usd(owed), "revenue_30d_usd": format_usd(revenue),
-            "requests_30d": requests, "chain": settings.chain_name, "receive_address": settings.receive_address,
+            "requests_30d": requests, "unresolved_reviews": unresolved_reviews,
+            "scan": {"ready": state.watcher.is_ready(), "backlog_blocks": state.watcher.backlog_blocks,
+                     "last_scan_at": iso_utc(state.watcher.last_scan_at) if state.watcher.last_scan_at else None}
+                    if state.watcher else None,
+            "chain": settings.chain_name, "receive_address": settings.receive_address,
             "wallet": wallet, "wallet_error": wallet_error}
 
 
@@ -113,6 +152,7 @@ def _model_out(m) -> dict:
             "upstream_model": m.upstream_model,
             "input_price": _price(m.input_price_micro), "output_price": _price(m.output_price_micro),
             "image_price": _price(m.image_price_micro),
+            "cost_image_price": _price(m.cost_image_price_micro),
             "cached_input_price": _price(m.cached_input_price_micro),
             "cost_input_price": _price(m.cost_input_price_micro),
             "cost_output_price": _price(m.cost_output_price_micro),
@@ -206,12 +246,19 @@ async def upstream_models(name: str, request: Request):
         headers["Authorization"] = f"Bearer {upstream.api_key}"
     try:
         resp = await state.http.get(upstream.base_url.rstrip("/") + "/models", headers=headers, timeout=20)
-        data = resp.json()
-    except (httpx.HTTPError, ValueError) as exc:
+    except httpx.TimeoutException:
+        raise HTTPException(502, "詢問上游模型清單逾時，請稍後再試") from None
+    except httpx.HTTPError as exc:
         raise HTTPException(502, f"問不到上游的模型清單：{type(exc).__name__}") from None
+    if resp.status_code >= 400:
+        raise HTTPException(502, f"上游回應 HTTP {resp.status_code}，無法取得模型清單")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise HTTPException(502, "上游回應格式錯誤，不是有效的 JSON") from None
     items = data.get("data") if isinstance(data, dict) else None
-    if resp.status_code >= 400 or not isinstance(items, list):
-        raise HTTPException(502, f"上游回應 HTTP {resp.status_code}，格式也不是模型清單")
+    if not isinstance(items, list):
+        raise HTTPException(502, "上游回應格式錯誤，也不是模型清單")
     result = []
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
@@ -246,7 +293,9 @@ async def revenue_rows(session, since: datetime) -> list[dict]:
                _sum(UsageLog.upstream_cost_micro), _sum(UsageLog.upstream_allowance_micro),
                _sum(case((UsageLog.upstream_cost_estimated.is_(True), 1), else_=0)),
                _sum(case((unknown, 1), else_=0)), _sum(case((unknown, UsageLog.cost_micro), else_=0)))
-        .where(UsageLog.created_at >= since, UsageLog.status != "pending")
+        .outerjoin(UsageResolution, UsageResolution.usage_id == UsageLog.id)
+        .where(UsageLog.created_at >= since, UsageLog.status != "pending",
+               UsageLog.status.not_in(REVIEW_STATUSES) | UsageResolution.usage_id.is_not(None))
         .group_by(UsageLog.upstream, UsageLog.model)
         .order_by(UsageLog.upstream, UsageLog.model)
     )).all()
@@ -292,7 +341,7 @@ async def list_users(request: Request):
 async def create_reset_link(user_id: int, request: Request):
     """一次性的重設密碼連結（客戶收不到信、或沒開寄信時用）。"""
     async with request.app.state.sessionmaker.begin() as session:
-        if await session.get(User, user_id) is None:
+        if await session.get(User, user_id, with_for_update=True) is None:
             raise HTTPException(404, "找不到這個使用者")
         token = create_password_reset(session, user_id)
     return {"link": reset_link(request.app.state.settings, token),
@@ -302,6 +351,7 @@ async def create_reset_link(user_id: int, request: Request):
 class CreditIn(BaseModel):
     usd: str = Field(max_length=32)  # 可為負數（扣回）
     note: str = Field(default="admin", max_length=64)
+    operation_id: str = Field(min_length=1, max_length=128)
 
 
 @router.post("/api/users/{user_id}/credit")
@@ -313,7 +363,96 @@ async def credit_user(user_id: int, body: CreditIn, request: Request):
     if micro == 0:
         raise HTTPException(400, "金額不能是 0")
     async with request.app.state.sessionmaker.begin() as session:
-        if not await change_balance(session, user_id, micro, "adjust", body.note or "admin"):
-            raise HTTPException(404, "找不到這個使用者")
-        balance = (await session.execute(select(User.balance_micro).where(User.id == user_id))).scalar_one()
-    return {"balance_usd": format_usd(balance)}
+        try:
+            balance = await adjust_balance(session, user_id, micro, body.note, body.operation_id)
+        except UserNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except OperationConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    return {"balance_usd": format_usd(balance), "operation_id": body.operation_id.strip()}
+
+
+# ---------------------------------------------------------------- 異常對帳
+
+
+@router.get("/api/reconciliation")
+async def reconciliation_queue(
+    request: Request,
+    page: int = 1,
+    page_size: int = 20,
+    status: str = "all",
+    resolution: str = "unresolved",
+    upstream: str = "",
+    model: str = "",
+    user_email: str = "",
+    pending_minutes: int = DEFAULT_LONG_PENDING_MINUTES,
+):
+    async with request.app.state.sessionmaker() as session:
+        try:
+            data = await list_review_queue(
+                session,
+                page=page,
+                page_size=page_size,
+                status_filter=status,
+                resolution_filter=resolution,
+                upstream=upstream,
+                model=model,
+                user_email=user_email,
+                pending_minutes=pending_minutes,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    settings: Settings = request.app.state.settings
+    data["upstreams"] = sorted(settings.upstreams)
+    return data
+
+
+class ResolveUsageIn(BaseModel):
+    net_cost_micro: int | None = Field(default=None, ge=0)
+    net_usd: str | None = Field(default=None, max_length=32)
+    note: str = Field(min_length=1, max_length=255)
+
+
+@router.post("/api/reconciliation/{usage_id}/resolve")
+async def resolve_reconciliation(usage_id: int, body: ResolveUsageIn, request: Request):
+    if (body.net_cost_micro is None) == (body.net_usd is None):
+        raise HTTPException(400, "請提供 net_cost_micro 或 net_usd（擇一）")
+    if body.net_usd is not None:
+        try:
+            net_micro = usd_to_micro(body.net_usd)
+        except ValueError as exc:
+            raise HTTPException(400, f"金額格式錯誤：{exc}") from None
+    else:
+        net_micro = body.net_cost_micro
+
+    async with request.app.state.sessionmaker.begin() as session:
+        try:
+            res = await resolve_usage(session, usage_id, net_cost_micro=net_micro, note=body.note)
+        except UsageNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except (AlreadyResolvedError, ResolutionStateError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        balance = (await session.execute(
+            select(User.balance_micro)
+            .join(UsageLog, UsageLog.user_id == User.id)
+            .where(UsageLog.id == usage_id)
+        )).scalar_one()
+
+    return {
+        "usage_id": res.usage_id,
+        "decision": res.decision,
+        "original_cost_micro": res.original_cost_micro,
+        "original_cost_usd": format_usd(res.original_cost_micro),
+        "net_cost_micro": res.net_cost_micro,
+        "net_cost_usd": format_usd(res.net_cost_micro),
+        "refund_micro": res.refund_micro,
+        "refund_usd": format_usd(res.refund_micro),
+        "refund_ledger_id": res.refund_ledger_id,
+        "note": res.note,
+        "resolved_at": iso_utc(res.resolved_at),
+        "user_balance_usd": format_usd(balance),
+    }

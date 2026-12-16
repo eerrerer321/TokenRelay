@@ -15,5 +15,8 @@ $env:PYTHONIOENCODING = "utf-8"  # 紀錄裡的中文才不會變亂碼
 $proc = Start-Process -FilePath $python -ArgumentList "-m", "app.serve" -WorkingDirectory $root -NoNewWindow -Wait `
     -PassThru -RedirectStandardOutput (Join-Path $root "logs\relay-$stamp.out.log") `
     -RedirectStandardError (Join-Path $root "logs\relay-$stamp.err.log")
-# 不是正常結束 → 回傳錯誤碼，工作排程器看到失敗會在 1 分鐘後自動重啟
+# 不是正常結束 → 確定回傳非零錯誤碼，工作排程器看到失敗才會記錄失敗並於 1 分鐘後重啟
+if ($null -eq $proc -or $null -eq $proc.ExitCode) {
+    exit 1
+}
 exit $proc.ExitCode

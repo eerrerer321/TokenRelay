@@ -1,15 +1,20 @@
 """儲值：尾數訂單、掃鏈入帳，以及假幣、重複入帳、金額不符、掃鏈延遲等情境。"""
 
+import time
 from datetime import timedelta
 from decimal import Decimal
 
+import httpx
 import pytest
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
+from app import chain as chain_mod
 from app import deposits
+from app.chain import ChainWatcher, RpcError
 from app.config import TokenConfig
 from app.db import utcnow
+from app.deposit_targets import DepositOrderTarget, migrate_legacy_pending_orders
 from app.deposits import assign_transfer, record_transfer
 from app.models import ChainCursor, ChainTransfer, DepositOrder, User
 from tests.conftest import FAKE_USDT, RECEIVE, USDC, USDT, auth
@@ -288,3 +293,284 @@ async def test_users_only_see_their_own_orders(h):
     bob = await h.register_login("bob@example.com")
     await create_order(h, alice)
     assert (await h.client.get("/api/deposits", headers=auth(bob))).json() == []
+
+
+async def test_create_order_uses_fresh_trusted_head_and_ignores_earlier_transfer(h):
+    """開單必須即時詢問可信鏈高作為 min_block，避免開單前剛發生在較高區塊的同金額轉帳被誤認。"""
+    h.chain.head = 10
+    await h.chain_ready()
+    session_token = await h.register_login()
+
+    # 尚未再次輪詢前，鏈上已前進到 50；開單必須取得最新高度 50 而非舊游標 10
+    h.chain.head = 50
+    order = (await create_order(h, session_token)).json()
+
+    # 區塊 45（介於 10 與 50 之間）與區塊 50 本身的轉帳都早於／等於開單高度，不能對上
+    h.chain.add_transfer(contract=USDT, to=RECEIVE, amount_raw=to_raw(order["pay_amount"]), block=45)
+    h.chain.add_transfer(contract=USDT, to=RECEIVE, amount_raw=to_raw(order["pay_amount"]), block=50)
+    # 第 51 塊已有新款，但此時僅確認到 50。
+    h.chain.add_transfer(contract=USDT, to=RECEIVE, amount_raw=to_raw(order["pay_amount"]), block=51)
+    h.chain.head = 53
+    result = await h.app.state.watcher.poll_once()
+    assert result["unmatched"] == 2 and result["matched"] == 0
+    assert await order_status(h, order["id"]) == "pending"
+
+    # 只有區塊 > 50 的轉帳才會入帳
+    h.chain.head = 56
+    result = await h.app.state.watcher.poll_once()
+    assert result["matched"] == 1
+    assert await order_status(h, order["id"]) == "paid"
+
+
+async def test_create_order_refuses_untrusted_rpc_states(h, monkeypatch):
+    """RPC 不可用、高度倒退、區塊過舊、停滯、落後過多或鏈 ID 不符時，一律拒絕開單。"""
+    h.chain.head = 100
+    await h.chain_ready()
+    session_token = await h.register_login()
+
+    # 1. RPC 不可用
+    h.chain.unavailable = True
+    assert (await create_order(h, session_token)).status_code == 503
+    h.chain.unavailable = False
+
+    # 2. 高度倒退
+    h.chain.head = 95
+    assert (await create_order(h, session_token)).status_code == 503
+    h.chain.head = 100
+
+    # 3. 區塊時間戳記過舊（嚴重延遲的節點）
+    h.chain.head_timestamp = int(time.time()) - 3600
+    assert (await create_order(h, session_token)).status_code == 503
+    h.chain.head_timestamp = None
+
+    # 4. 鏈 ID 不符
+    h.chain.chain_id = 56
+    assert (await create_order(h, session_token)).status_code == 503
+    h.chain.chain_id = 97
+
+    # 5. 掃鏈嚴重落後（超過 max_block_lag）
+    h.chain.head = 2000
+    assert (await create_order(h, session_token)).status_code == 503
+    h.chain.head = 100
+
+    # 6. 鏈高長時間停滯
+    future = utcnow() + timedelta(seconds=300)
+    monkeypatch.setattr(chain_mod, "utcnow", lambda: future)
+    assert (await create_order(h, session_token)).status_code == 503
+
+
+async def test_self_payment_is_never_credited(h):
+    """收款地址自己轉給自己的轉帳不可折抵任何訂單或加餘額，也不得人工入帳。"""
+    await h.chain_ready()
+    session_token = await h.register_login()
+    order = (await create_order(h, session_token)).json()
+
+    h.chain.add_transfer(
+        contract=USDT, to=RECEIVE, sender=RECEIVE, amount_raw=to_raw(order["pay_amount"]), block=5
+    )
+    h.chain.head = 10
+    result = await h.app.state.watcher.poll_once()
+    assert result["matched"] == 0 and result["ignored"] == 1
+    assert await h.balance() == 0
+    assert await order_status(h, order["id"]) == "pending"
+
+    async with h.sm() as s:
+        transfer = (await s.execute(select(ChainTransfer))).scalar_one()
+    assert transfer.status == "ignored"
+    with pytest.raises(ValueError):
+        await assign_transfer(h.sm, h.app.state.settings, transfer.id, "alice@example.com")
+
+    # 直接呼叫 record_transfer 也必須擋下自我轉帳
+    token = h.app.state.settings.token_configs()["USDT"]
+    outcome = await record_transfer(
+        h.sm, "bsc-test", token, tx_hash="0x" + "cc" * 32, log_index=0, block_number=6,
+        from_address=RECEIVE, amount_raw=to_raw(order["pay_amount"]), to_address=RECEIVE,
+    )
+    assert outcome == "ignored"
+    assert await h.balance() == 0
+
+
+async def test_expire_only_current_chain_and_never_when_head_retreats_or_stale(h):
+    """高度倒退或節點過舊時絕不作廢訂單；正常作廢也只影響目前設定的鏈。"""
+    h.chain.head = 100
+    await h.chain_ready()
+    session_token = await h.register_login()
+    order = (await create_order(h, session_token)).json()
+    now = utcnow()
+    async with h.sm.begin() as s:
+        user_id = (await s.execute(select(User.id))).scalar_one()
+        other_order = DepositOrder(
+            user_id=user_id, chain="bsc-mainnet", token="USDT", amount_usd=10,
+            pay_amount_micro=10_000_200, min_block=0, status="pending",
+            created_at=now - timedelta(hours=3), expires_at=now - timedelta(hours=2),
+        )
+        s.add(other_order)
+        await s.execute(
+            update(DepositOrder).where(DepositOrder.id == order["id"]).values(expires_at=now - timedelta(hours=2))
+        )
+        other_id = other_order.id
+
+    # 高度倒退 → 不作廢
+    h.chain.head = 90
+    await h.app.state.watcher.poll_once()
+    assert await order_status(h, order["id"]) == "pending"
+    assert not h.app.state.watcher.is_ready()
+
+    # 區塊時間過舊 → 不作廢
+    h.chain.head = 101
+    h.chain.head_timestamp = int(time.time()) - 3600
+    await h.app.state.watcher.poll_once()
+    assert await order_status(h, order["id"]) == "pending"
+
+    # 節點恢復新鮮 → 只作廢目前鏈 bsc-test 的過期單，不動別條鏈 bsc-mainnet
+    h.chain.head_timestamp = None
+    h.chain.head = 105
+    while await h.app.state.watcher.poll_once() is not None:
+        pass
+    assert await order_status(h, order["id"]) == "expired"
+    assert await order_status(h, other_id) == "pending"
+
+
+async def test_assign_transfer_rejects_other_chain(h):
+    """人工入帳不得把其他鏈的未配對轉帳加給目前鏈的帳號。"""
+    await h.register_login("alice@example.com")
+    async with h.sm.begin() as s:
+        t = ChainTransfer(
+            chain="bsc-mainnet", token="USDT", token_contract=USDT, decimals=18,
+            tx_hash="0x" + "dd" * 32, log_index=0, block_number=1,
+            from_address="0x" + "11" * 20, amount_raw=str(to_raw("10")), status="unmatched",
+        )
+        s.add(t)
+        await s.flush()
+        tid = t.id
+    with pytest.raises(ValueError, match="bsc-mainnet"):
+        await assign_transfer(h.sm, h.app.state.settings, tid, "alice@example.com")
+    assert await h.balance() == 0
+
+
+async def test_order_snapshots_keep_historical_targets_and_scan_across_restarts(h):
+    """換收款地址與合約／精度後，舊單顯示並繼續掃描舊目標（重啟後亦然），且不會跨目標錯配。"""
+    h.chain.head = 10
+    await h.chain_ready()
+    session_token = await h.register_login()
+
+    old_order = (await create_order(h, session_token, token="USDT", amount=10)).json()
+    assert old_order["to_address"] == RECEIVE.lower()
+    assert old_order["token_contract"] == USDT.lower()
+
+    # 同鏈內更換收款地址、USDT 合約與小數位數（模擬改 config.ini 後重啟 ChainWatcher）
+    new_receive = "0x" + "cd" * 20
+    new_usdt = "0x" + "03" * 20
+    h.app.state.settings.receive_address = new_receive
+    h.app.state.settings.tokens = {"USDT": TokenConfig(symbol="USDT", contract=new_usdt, decimals=6)}
+    restarted_watcher = ChainWatcher(
+        h.app.state.settings, h.sm, httpx.AsyncClient(transport=httpx.MockTransport(h.chain.handle))
+    )
+    h.app.state.watcher = restarted_watcher
+    try:
+        h.chain.head = 15
+        await restarted_watcher.poll_once()
+        new_order = (await create_order(h, session_token, token="USDT", amount=10)).json()
+        assert new_order["to_address"] == new_receive.lower()
+        assert new_order["token_contract"] == new_usdt.lower()
+
+        # 查詢列表時，兩張單各自顯示建單當時的目標
+        listed = {item["id"]: item for item in (await h.client.get("/api/deposits", headers=auth(session_token))).json()}
+        assert listed[old_order["id"]]["to_address"] == RECEIVE.lower()
+        assert listed[old_order["id"]]["token_contract"] == USDT.lower()
+        assert listed[new_order["id"]]["to_address"] == new_receive.lower()
+        assert listed[new_order["id"]]["token_contract"] == new_usdt.lower()
+
+        # 錯把舊單金額打到新地址＋新合約（6 位小數）→ 不可匹配舊單
+        h.chain.add_transfer(
+            contract=new_usdt, to=new_receive, amount_raw=to_raw(old_order["pay_amount"], decimals=6), block=20
+        )
+        # 錯把新單金額打到舊地址＋舊合約（18 位小數）→ 不可匹配新單
+        h.chain.add_transfer(
+            contract=USDT, to=RECEIVE, amount_raw=to_raw(new_order["pay_amount"], decimals=18), block=20
+        )
+        h.chain.head = 25
+        res = await restarted_watcher.poll_once()
+        assert res["matched"] == 0 and res["unmatched"] == 2
+
+        # 打到各自正確的地址、合約與精度 → 分別入帳
+        h.chain.add_transfer(
+            contract=USDT, to=RECEIVE, amount_raw=to_raw(old_order["pay_amount"], decimals=18), block=26
+        )
+        h.chain.add_transfer(
+            contract=new_usdt, to=new_receive, amount_raw=to_raw(new_order["pay_amount"], decimals=6), block=26
+        )
+        h.chain.head = 30
+        res = await restarted_watcher.poll_once()
+        assert res["matched"] == 2
+        assert await order_status(h, old_order["id"]) == "paid"
+        assert await order_status(h, new_order["id"]) == "paid"
+        assert await h.balance() == to_micro(old_order["pay_amount"]) + to_micro(new_order["pay_amount"])
+
+        # 舊單結案後，下一輪掃描不再查詢舊目標
+        h.chain.get_logs_calls.clear()
+        h.chain.head = 35
+        await restarted_watcher.poll_once()
+        queried_contracts = {c["address"].lower() for c in h.chain.get_logs_calls}
+        assert queried_contracts == {new_usdt.lower()}
+    finally:
+        await restarted_watcher.http.aclose()
+
+
+async def test_legacy_pending_orders_require_safe_migration_and_never_silently_switch(h):
+    """沒有快照的舊版待付款訂單不得靜默套用新設定，須先明確安全遷移才能繼續掃鏈與開單。"""
+    await h.chain_ready()
+    session_token = await h.register_login()
+    now = utcnow()
+    async with h.sm.begin() as s:
+        user_id = (await s.execute(select(User.id))).scalar_one()
+        legacy = DepositOrder(
+            user_id=user_id, chain="bsc-test", token="USDT", amount_usd=10,
+            pay_amount_micro=10_000_900, min_block=0, status="pending",
+            created_at=now, expires_at=now + timedelta(minutes=30),
+        )
+        s.add(legacy)
+        await s.flush()
+        legacy_id = legacy.id
+
+    # 先改成新收款地址
+    new_receive = "0x" + "cd" * 20
+    h.app.state.settings.receive_address = new_receive
+
+    # 歷史查詢不能靜默顯示新地址
+    listed = (await h.client.get("/api/deposits", headers=auth(session_token))).json()
+    assert listed[0]["id"] == legacy_id
+    assert listed[0]["to_address"] is None and listed[0]["token_contract"] is None
+
+    # 掃鏈與開單都必須拒絕
+    with pytest.raises(RpcError, match="安全遷移"):
+        await h.app.state.watcher.poll_once()
+    assert not h.app.state.watcher.is_ready()
+    assert (await create_order(h, session_token)).status_code == 503
+
+    # 缺漏幣種的遷移會失敗並回滾
+    with pytest.raises(ValueError, match="USDT"):
+        await migrate_legacy_pending_orders(
+            h.sm, chain="bsc-test", receive_address=RECEIVE,
+            tokens={"USDC": TokenConfig(symbol="USDC", contract=USDC)},
+        )
+
+    # 明確提供舊目標進行遷移
+    migrated = await migrate_legacy_pending_orders(
+        h.sm, chain="bsc-test", receive_address=RECEIVE,
+        tokens={"USDT": TokenConfig(symbol="USDT", contract=USDT, decimals=18)},
+    )
+    assert migrated == 1
+
+    # 遷移後可正常開新單、且舊單仍對得上打往舊地址的付款
+    h.chain.head = 5
+    await h.app.state.watcher.poll_once()
+    assert h.app.state.watcher.is_ready()
+    assert (await create_order(h, session_token)).status_code == 201
+
+    h.chain.add_transfer(contract=USDT, to=RECEIVE, amount_raw=to_raw("10.0009"), block=6)
+    h.chain.head = 10
+    res = await h.app.state.watcher.poll_once()
+    assert res["matched"] == 1
+    assert await order_status(h, legacy_id) == "paid"
+    assert await h.balance() == to_micro("10.0009")

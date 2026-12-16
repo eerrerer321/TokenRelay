@@ -430,10 +430,12 @@ async def test_image_generation_charges_per_image(h):
     usage = await last_usage(h)
     assert (usage.status, usage.hold_micro, usage.cost_micro) == ("ok", 40_000, 40_000)
 
-    h.upstream.image_count = 2  # 上游多給了圖：照實際張數收
+    h.upstream.image_count = 2  # 上游多給了圖：實扣不能超過預扣，超過時標記 over_hold
     r = await post(h, "/v1/images/generations", key, {"model": "painter", "prompt": "a cat"})
-    assert (await last_usage(h)).cost_micro == 80_000
-    assert await h.balance() == CREDIT - 120_000
+    assert r.status_code == 200
+    usage = await last_usage(h)
+    assert (usage.status, usage.hold_micro, usage.cost_micro) == ("over_hold", 40_000, 40_000)
+    assert await h.balance() == CREDIT - 80_000
 
 
 async def test_image_generation_without_images_keeps_hold(h):
@@ -475,7 +477,11 @@ async def test_speech_masks_upstream_key_in_200_errors(h):
     key = await setup_user(h, name="tts", kind="speech", input_price=2_000_000, output_price=None)
     h.upstream.mode = "leak200"
     r = await post(h, "/v1/audio/speech", key, {"model": "tts", "input": "hi", "voice": "alloy"})
+    assert r.status_code == 502
+    assert r.json()["error"]["code"] == "upstream_error_body"
     assert UPSTREAM_SECRET not in r.text
+    assert "[已遮蔽]" in r.text
+    assert (await last_usage(h)).status == "upstream_error_body"
 
 
 async def test_speech_refunds_on_upstream_error(h):

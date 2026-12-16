@@ -11,14 +11,18 @@ from pathlib import Path
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 
-from app.backup import backup_sqlite
-from app.billing import change_balance, format_usd, usd_to_micro
+from app.backup import PROJECT_REQUIRED_TABLES, _sqlite_path_from_url, backup_postgres, backup_sqlite
+from app.billing import format_usd, usd_to_micro
 from app.chain import ChainWatcher
 from app.config import ConfigError, get_settings
 from app.db import create_tables, make_engine, make_sessionmaker
 from app.deposits import assign_transfer
+from app.instance_lock import instance_lock
 from app.models import ChainTransfer, User
+from app.operations import check_operations
+from app.reconciliation import adjust_balance
 
 
 def usd_arg(text: str) -> int:
@@ -55,8 +59,21 @@ async def cmd_credit(args, _settings, sm):
         user = (await session.execute(select(User).where(User.email == args.email.lower()))).scalar_one_or_none()
         if user is None:
             raise SystemExit(f"找不到使用者 {args.email}")
-        await change_balance(session, user.id, args.usd, "adjust", args.note[:64])
-    print(f"已調整 {args.email} 餘額 {format_usd(args.usd)} 美元")
+        try:
+            balance = await adjust_balance(session, user.id, args.usd, args.note, args.operation_id)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+    print(f"操作完成，該次調整後餘額 {format_usd(balance)} 美元")
+
+
+async def cmd_check_operations(args, settings, sm):
+    report = await check_operations(
+        sm, Path(args.dir), pending_minutes=args.pending_minutes, backup_hours=args.backup_hours,
+        postgres=settings.database_url.startswith("postgresql"),
+    )
+    print(json.dumps(report))
+    if not report["ok"]:
+        raise SystemExit(1)
 
 
 async def cmd_list_unmatched(_args, _settings, sm):
@@ -82,7 +99,10 @@ async def cmd_poll_chain(_args, settings, sm):
     if not settings.chain_enabled:
         raise SystemExit("儲值未啟用：config.ini 的 [chain] rpc_url、receive_address 和至少一個 [token:...] 都要填")
     async with httpx.AsyncClient(timeout=20) as http:
-        result = await ChainWatcher(settings, sm, http).poll_once()
+        watcher = ChainWatcher(settings, sm, http)
+        result = await watcher.poll_once()
+        if result is None and not watcher.is_ready():
+            raise SystemExit("無法確認鏈高，未完成掃鏈")
     print(json.dumps(result, ensure_ascii=False) if result else "沒有新的已確認區塊")
 
 
@@ -91,12 +111,23 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(required=True)
 
     p = sub.add_parser("list-models", help="列出 config.ini 裡的模型與價格")
-    p.set_defaults(func=cmd_list_models)
+    p.set_defaults(func=cmd_list_models, needs_db=False)
+
+    p = sub.add_parser("bind-environment", help="核帳與備份後，將相容舊庫綁定到原鏈")
+    p.add_argument("--chain", required=True)
+    p.set_defaults(adopt=True)
+
+    p = sub.add_parser("check-operations", help="檢查帳本、待處理交易與備份時效")
+    p.add_argument("--dir", default="backups")
+    p.add_argument("--pending-minutes", type=int, default=10)
+    p.add_argument("--backup-hours", type=int, default=26)
+    p.set_defaults(func=cmd_check_operations)
 
     p = sub.add_parser("credit", help="手動調整使用者餘額（可為負數）")
     p.add_argument("--email", required=True)
     p.add_argument("--usd", required=True, type=usd_arg)
     p.add_argument("--note", default="admin")
+    p.add_argument("--operation-id", required=True, help="唯一調帳編號，重試同一筆請沿用")
     p.set_defaults(func=cmd_credit)
 
     p = sub.add_parser("list-unmatched", help="列出對不上訂單的鏈上轉帳")
@@ -110,16 +141,25 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("poll-chain", help="手動掃一次鏈（除錯用）")
     p.set_defaults(func=cmd_poll_chain)
 
-    p = sub.add_parser("backup", help="備份 SQLite 資料庫（伺服器運作中也可以跑）")
+    p = sub.add_parser("backup", help="備份資料庫（伺服器運作中也可以跑）")
     p.add_argument("--dir", default="backups", help="備份放哪個資料夾（預設 backups）")
     p.add_argument("--keep", type=int, default=14, help="只留最新的幾份（預設 14）")
-    p.set_defaults(func=cmd_backup)
+    p.add_argument("--allow-empty-users", action="store_true", help="允許備份 users 資料表為空的資料庫")
+    p.set_defaults(func=cmd_backup, needs_db=False)
     return parser
 
 
 async def cmd_backup(args, settings, _sm):
+    url = make_url(settings.database_url)
+    backup_fn = backup_postgres if url.drivername.startswith("postgresql") else backup_sqlite
     try:
-        dest = backup_sqlite(settings.database_url, Path(args.dir), args.keep)
+        dest = backup_fn(
+            settings.database_url,
+            Path(args.dir),
+            args.keep,
+            required_tables=PROJECT_REQUIRED_TABLES,
+            require_nonempty_users=not args.allow_empty_users,
+        )
     except ValueError as exc:
         raise SystemExit(f"備份失敗：{exc}") from None
     print(f"已備份到 {dest}")
@@ -130,9 +170,21 @@ async def _run(args) -> None:
         settings = get_settings()
     except ConfigError as exc:
         raise SystemExit(str(exc)) from None
+    if not getattr(args, "needs_db", True):
+        await args.func(args, settings, None)
+        return
+    if settings.database_url.startswith("sqlite") and not _sqlite_path_from_url(settings.database_url).is_file():
+        raise SystemExit("找不到既有帳本，請確認 database_url。新站須先啟動服務。")
     engine = make_engine(settings.database_url)
     try:
-        await create_tables(engine)
+        if getattr(args, "adopt", False):
+            if args.chain != settings.chain_name:
+                raise SystemExit("指定鏈名與設定不符")
+            async with instance_lock(engine):
+                await create_tables(engine, settings, adopt=True)
+            print("帳本環境已確認")
+            return
+        await create_tables(engine, settings)
         await args.func(args, settings, make_sessionmaker(engine))
     finally:
         await engine.dispose()

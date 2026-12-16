@@ -8,6 +8,8 @@ backups/
 .env
 *.db
 *.db-journal
+*.db.lock
+.settlement_recovery/
 __pycache__/
 .pytest_cache/
 .venv/

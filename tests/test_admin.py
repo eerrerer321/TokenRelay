@@ -1,5 +1,6 @@
 """站長後台：只限本機、改 config.ini（保留註解）並立即生效、錢包餘額、重設密碼連結。"""
 
+import uuid
 from datetime import datetime, timedelta
 
 import httpx
@@ -8,9 +9,10 @@ from sqlalchemy import delete, select
 
 from app.admin import _money, revenue_periods
 from app.billing import format_usd
+from app.chain import RpcError
 from app.config import ConfigError
 from app.db import utcnow
-from app.models import UsageLog
+from app.models import Ledger, UsageLog, User
 from app.config_edit import add_section, remove_section, set_values
 from app.main import create_app
 from app.serve import _proxy_app, _public_app
@@ -149,7 +151,9 @@ async def test_changes_require_custom_header_against_csrf(ah):
     """別的網站可以讓你的瀏覽器送 POST 到 localhost，但沒辦法加自訂標頭（瀏覽器會先問、後台不會答應）。"""
     r = await ah.client.put("/admin/api/models/gpt-test", json={"values": {"input_price": "0"}})
     assert r.status_code == 403
-    r = await ah.client.post("/admin/api/users/1/credit", json={"usd": "100"})
+    r = await ah.client.post("/admin/api/users/1/credit", json={"usd": "100", "operation_id": "csrf-op"})
+    assert r.status_code == 403
+    r = await ah.client.post("/admin/api/reconciliation/1/resolve", json={"net_cost_micro": 0, "note": "csrf"})
     assert r.status_code == 403
     assert "input_price = 1" in ah.text()
 
@@ -164,7 +168,11 @@ async def setup_friend(ah, credit_usd="1"):
     token = (await c.post("/api/login", json={"email": "f@example.com", "password": "friend-pass-1"})).json()["token"]
     key = (await c.post("/api/keys", json={"name": "k"}, headers=auth(token))).json()["key"]
     user_id = (await c.get("/admin/api/users")).json()[0]["id"]
-    assert (await c.post(f"/admin/api/users/{user_id}/credit", json={"usd": credit_usd}, headers=ADMIN)).status_code == 200
+    assert (await c.post(
+        f"/admin/api/users/{user_id}/credit",
+        json={"usd": credit_usd, "operation_id": f"setup-{uuid.uuid4().hex}"},
+        headers=ADMIN,
+    )).status_code == 200
     return token, key, user_id
 
 
@@ -253,10 +261,11 @@ async def test_create_and_delete_model(ah):
 
 async def test_switching_model_kind_clears_unused_prices(ah):
     """後台把對話模型改成圖片模型時，網頁會把用不到的欄位送空字串（= 用預設值）。"""
-    r = await ah.put_model("gpt-test", kind="image", image_price="0.04", input_price="", output_price="",
+    r = await ah.put_model("gpt-test", kind="image", image_price="0.04", cost_image_price="0.03", input_price="", output_price="",
                            max_output_tokens="")
     assert r.status_code == 200, r.text
     assert r.json()["kind"] == "image" and r.json()["image_price"] == "0.040000"
+    assert r.json()["cost_image_price"] == "0.030000"
     model = ah.app.state.settings.models["gpt-test"]
     assert (model.kind, model.input_price_micro, model.output_price_micro) == ("image", None, None)
     # 圖片模型沒填每張價格 → 拒絕，檔案不動
@@ -299,7 +308,7 @@ async def test_revenue_splits_reported_estimated_and_unknown_upstream_cost(ah):
                                cost_cached_input_price="0.1")).status_code == 200
     ah.upstream.usage_extra = {"prompt_tokens_details": {"cached_tokens": 4}}
     assert (await chat(ah, key)).status_code == 200
-    # 4. 上游沒給用量 → 收全額預扣，上游花多少不知道（不能當成全賺）
+    # 4. 上游沒給用量 → 保留預扣，但核對前不認列收入
     ah.upstream.mode = "no_usage"
     assert (await chat(ah, key)).status_code == 200
     # 5. 上游回錯誤 → 全額退款：沒收錢，所以不算「不知道上游花多少」
@@ -311,15 +320,18 @@ async def test_revenue_splits_reported_estimated_and_unknown_upstream_cost(ah):
             for r in rows] == [("fake", 30, False, 40), ("fake", None, None, None), ("fake", 24, True, None),
                                ("fake", None, None, None), ("fake", None, None, None)]
     assert rows[2].cached_tokens == 4
-    hold = rows[3].cost_micro
+    assert rows[3].status == "no_usage" and rows[3].cost_micro == rows[3].hold_micro > 0
+    overview = (await ah.client.get("/admin/api/overview")).json()
+    assert overview["unresolved_reviews"] == 1
+    assert overview["revenue_30d_usd"] == format_usd(150)
 
     periods = (await ah.client.get("/admin/api/revenue")).json()["periods"]
     assert [p["code"] for p in periods] == ["today", "7d", "30d"]
     for period in periods:
         assert period["rows"] == [{
-            "upstream": "fake", "model": "gpt-test", "requests": 5, "revenue": format_usd(150 + hold),
-            "upstream_cost": format_usd(54), "allowance": format_usd(40), "estimated": 1, "unknown": 2,
-            "unknown_revenue": format_usd(50 + hold), "profit": format_usd(150 - 50 - 54),
+            "upstream": "fake", "model": "gpt-test", "requests": 4, "revenue": format_usd(150),
+            "upstream_cost": format_usd(54), "allowance": format_usd(40), "estimated": 1, "unknown": 1,
+            "unknown_revenue": format_usd(50), "profit": format_usd(150 - 50 - 54),
         }]
         assert period["total"]["profit"] == format_usd(46)
 
@@ -416,3 +428,77 @@ def test_editor_keeps_everything_else_byte_for_byte():
         set_values(text, "model:missing", {"input_price": "1"})
     with pytest.raises(ConfigError):
         set_values(text, "model:a", {"input_price": "1\r\n[site]"})
+
+
+# ---------------------------------------------------------------- 調帳冪等與錯誤遮蔽
+
+
+async def test_credit_requires_operation_id_is_idempotent_and_rejects_mismatch_or_negative(ah):
+    _, _, user_id = await setup_friend(ah, credit_usd="1")
+
+    missing = await ah.client.post(f"/admin/api/users/{user_id}/credit", json={"usd": "1"}, headers=ADMIN)
+    assert missing.status_code == 422
+
+    blank = await ah.client.post(f"/admin/api/users/{user_id}/credit",
+                                 json={"usd": "1", "operation_id": "   "}, headers=ADMIN)
+    assert blank.status_code == 400
+
+    payload = {"usd": "2.5", "note": "bonus", "operation_id": "op-credit-1"}
+    r1 = await ah.client.post(f"/admin/api/users/{user_id}/credit", json=payload, headers=ADMIN)
+    assert r1.status_code == 200 and r1.json()["balance_usd"] == "3.500000"
+
+    # 同一個 operation_id + 相同內容重試 → 回傳同一結果，不會重複加錢
+    r2 = await ah.client.post(f"/admin/api/users/{user_id}/credit", json=payload, headers=ADMIN)
+    assert r2.status_code == 200 and r2.json()["balance_usd"] == "3.500000"
+
+    # 同一個 operation_id 但金額／備註／使用者不同 → 409 拒絕
+    for bad in (
+        {"usd": "5", "note": "bonus", "operation_id": "op-credit-1"},
+        {"usd": "2.5", "note": "other", "operation_id": "op-credit-1"},
+    ):
+        conflict = await ah.client.post(f"/admin/api/users/{user_id}/credit", json=bad, headers=ADMIN)
+        assert conflict.status_code == 409
+
+    # 扣到變負數 → 400 拒絕，餘額不動
+    neg = await ah.client.post(f"/admin/api/users/{user_id}/credit",
+                               json={"usd": "-10", "note": "clawback", "operation_id": "op-neg-1"}, headers=ADMIN)
+    assert neg.status_code == 400
+
+    async with ah.app.state.sessionmaker() as s:
+        bal = (await s.execute(select(User.balance_micro).where(User.id == user_id))).scalar_one()
+        adjust_rows = (await s.execute(select(Ledger).where(Ledger.user_id == user_id, Ledger.kind == "adjust"))).scalars().all()
+    assert bal == 3_500_000
+    assert len(adjust_rows) == 2
+
+
+async def test_wallet_error_and_upstream_model_errors_are_sanitized(ah, monkeypatch):
+    secret_url = "https://bsc-secret-node.example.com/v1/SECRET_RPC_API_KEY"
+
+    async def fail_connect():
+        req = httpx.Request("POST", secret_url)
+        raise httpx.ConnectError(f"failed connecting to {secret_url} with token=xyz", request=req)
+
+    monkeypatch.setattr(ah.app.state.watcher, "wallet_balances", fail_connect)
+    d1 = (await ah.client.get("/admin/api/overview")).json()
+    assert d1["wallet"] is None and d1["wallet_error"]
+    assert "SECRET_RPC_API_KEY" not in d1["wallet_error"]
+    assert "https://" not in d1["wallet_error"]
+    assert "failed connecting" not in d1["wallet_error"]
+
+    async def fail_rpc():
+        raise RpcError(f"eth_getBalance 失敗：{secret_url} raw internal error")
+
+    monkeypatch.setattr(ah.app.state.watcher, "wallet_balances", fail_rpc)
+    d2 = (await ah.client.get("/admin/api/overview")).json()
+    assert d2["wallet_error"]
+    assert "SECRET_RPC_API_KEY" not in d2["wallet_error"]
+    assert "raw internal error" not in d2["wallet_error"]
+
+    async def fail_http(*_args, **_kwargs):
+        req = httpx.Request("GET", "https://upstream-secret.example.com/v1/models")
+        return httpx.Response(500, text=f"upstream panic {UPSTREAM_SECRET} at https://internal.local", request=req)
+
+    monkeypatch.setattr(ah.app.state.http, "get", fail_http)
+    r = await ah.client.get("/admin/api/upstreams/fake/models")
+    assert r.status_code == 502
+    assert UPSTREAM_SECRET not in r.text and "internal.local" not in r.text and "upstream panic" not in r.text

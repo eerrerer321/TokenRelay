@@ -57,16 +57,17 @@ function errorText(data, status) {
 }
 
 class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, { sessionExpired = false } = {}) {
     super(message);
     this.status = status;
+    this.sessionExpired = sessionExpired;
   }
 }
 
-async function api(path, { method = "GET", body } = {}) {
+async function api(path, { method = "GET", body, auth = true } = {}) {
   const headers = {};
-  const token = getToken();
-  if (token) headers.Authorization = "Bearer " + token;
+  const sentToken = auth ? getToken() : null;
+  if (sentToken) headers.Authorization = "Bearer " + sentToken;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let resp;
   try {
@@ -76,10 +77,13 @@ async function api(path, { method = "GET", body } = {}) {
   }
   const data = resp.status === 204 ? null : await resp.json().catch(() => null);
   if (!resp.ok) {
-    if (resp.status === 401 && token) {
-      // 登入過期：清掉 token 回登入頁
-      setToken(null);
-      route();
+    if (resp.status === 401 && sentToken) {
+      // 登入過期：只在目前仍是同一組 token 時才清掉回登入頁，避免遲到的舊請求覆蓋剛登入的新狀態
+      if (getToken() === sentToken) {
+        setToken(null);
+        route();
+      }
+      throw new ApiError(errorText(data, resp.status), resp.status, { sessionExpired: true });
     }
     throw new ApiError(errorText(data, resp.status), resp.status);
   }
@@ -103,7 +107,8 @@ async function guarded(fn) {
   try {
     await fn();
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401 && !getToken()) return; // 已經回登入頁了
+    // 已登入狀態過期時會直接導回登入頁，不額外跳錯誤；登入帳密錯誤（sessionExpired = false）要顯示錯誤
+    if (err instanceof ApiError && err.sessionExpired) return;
     showAlert(err.message || String(err));
   }
 }
@@ -122,14 +127,29 @@ const USAGE_STATUS = {
   pending: ["進行中", "info"],
   upstream_unreachable: ["上游連不到（不收費）", "secondary"],
   upstream_error: ["上游錯誤（不收費）", "secondary"],
-  upstream_timeout: ["上游逾時（先收預扣，待站長確認）", "warning"],
+  upstream_timeout: ["上游逾時，保留預扣", "warning"],
   upstream_broken: ["上游中途斷線", "warning"],
   bad_upstream_response: ["上游回應異常", "warning"],
+  upstream_error_body: ["上游回傳錯誤內容", "warning"],
   no_usage: ["上游沒給用量", "warning"],
   interrupted: ["中途中斷", "warning"],
   abandoned: ["伺服器重啟時未完成", "warning"],
+  over_hold: ["實際費用超過預扣", "warning"],
   error: ["錯誤", "danger"],
+  reviewed: ["站長已確認", "secondary"],
+  refunded: ["已退費", "success"],
 };
+const USAGE_AWAITING_VERIFICATION = new Set([
+  "upstream_timeout",
+  "no_usage",
+  "abandoned",
+  "interrupted",
+  "upstream_broken",
+  "bad_upstream_response",
+  "upstream_error_body",
+  "error",
+  "over_hold",
+]);
 const DEPOSIT_STATUS = {
   pending: ["待付款", "warning"],
   paid: ["已入帳", "success"],
@@ -137,7 +157,8 @@ const DEPOSIT_STATUS = {
 };
 const LEDGER_KIND = {
   hold: "預扣",
-  settle: "結算（多退少補）",
+  settle: "結算退回差額",
+  refund: "對帳退款",
   deposit: "儲值",
   deposit_manual: "人工入帳",
   adjust: "站長調整",
@@ -145,6 +166,12 @@ const LEDGER_KIND = {
 
 function statusBadge(map, status) {
   const [text, color] = map[status] || [status, "secondary"];
+  return badge(text, color);
+}
+
+function usageStatusBadge(status) {
+  const [label, color] = USAGE_STATUS[status] || [status, "secondary"];
+  const text = USAGE_AWAITING_VERIFICATION.has(status) ? `${label}（待站長確認）` : label;
   return badge(text, color);
 }
 
@@ -175,6 +202,7 @@ $("tab-login").addEventListener("submit", (event) => {
     const data = await api("/api/login", {
       method: "POST",
       body: { email: form.email.value, password: form.password.value },
+      auth: false,
     });
     setToken(data.token);
     form.reset();
@@ -191,6 +219,7 @@ $("tab-register").addEventListener("submit", (event) => {
     await api("/api/register", {
       method: "POST",
       body: { email: form.email.value, password: form.password.value, invite_code: form.invite_code.value },
+      auth: false,
     });
     $("login-email").value = form.email.value;
     form.reset();
@@ -208,7 +237,7 @@ $("forgot-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
   guarded(async () => {
-    await api("/api/password-forgot", { method: "POST", body: { email: form.email.value } });
+    await api("/api/password-forgot", { method: "POST", body: { email: form.email.value }, auth: false });
     form.reset();
     $("forgot-card").classList.add("d-none");
     clearAlerts();
@@ -249,7 +278,7 @@ async function loadOverview() {
   tbody.replaceChildren(...rows.map((u) => el("tr", {},
     el("td", {}, fmtTime(u.created_at)),
     el("td", {}, u.model),
-    el("td", {}, statusBadge(USAGE_STATUS, u.status)),
+    el("td", {}, usageStatusBadge(u.status)),
     el("td", { class: "text-end" }, `${u.prompt_tokens ?? "-"} / ${u.completion_tokens ?? "-"}`),
     el("td", { class: "text-end font-monospace" }, u.cost_usd),
   )));
@@ -355,7 +384,7 @@ async function loadUsage() {
     el("td", {}, fmtTime(u.created_at)),
     el("td", {}, u.model),
     el("td", {}, u.stream ? "是" : "否"),
-    el("td", {}, statusBadge(USAGE_STATUS, u.status)),
+    el("td", {}, usageStatusBadge(u.status)),
     el("td", { class: "text-end" }, u.prompt_tokens ?? "-"),
     el("td", { class: "text-end" }, u.completion_tokens ?? "-"),
     el("td", { class: "text-end font-monospace" }, u.hold_usd),
@@ -578,7 +607,11 @@ $("reset-form").addEventListener("submit", (event) => {
     return;
   }
   guarded(async () => {
-    await api("/api/password-reset", { method: "POST", body: { token: resetToken(), password: form.password.value } });
+    await api("/api/password-reset", {
+      method: "POST",
+      body: { token: resetToken(), password: form.password.value },
+      auth: false,
+    });
     form.reset();
     setToken(null); // 舊的登入在伺服器端已經失效
     history.replaceState(null, "", location.pathname); // 把用過的 token 從網址列和瀏覽紀錄拿掉

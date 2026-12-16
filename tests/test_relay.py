@@ -14,7 +14,6 @@ from app import relay
 from app.billing import TOOLS_MARGIN_TOKENS, HoldRejected, calc_cost, estimate_hold, place_hold, settle
 from app.config import ModelConfig, UpstreamConfig
 from app.db import taiwan_day_start, utcnow
-from app.main import create_app
 from app.models import ApiKey, UsageLog
 from app.relay import encode_upstream_body, prepare_upstream_body
 from tests.conftest import auth
@@ -251,11 +250,9 @@ async def test_holds_left_pending_by_a_crash_are_settled_on_startup(h):
         api_key = (await s.execute(select(ApiKey))).scalar_one()
     await place_hold(h.sm, user_id=api_key.user_id, api_key_id=api_key.id, model="gpt-test", stream=True, hold=500)
 
-    restarted = create_app(h.app.state.settings, start_watcher=False)  # 模擬重啟：同一個資料庫再啟動一次
-    async with restarted.router.lifespan_context(restarted):
-        pass
+    await h.restart()
     usage = await last_usage(h)
-    # 跟「拿不到用量」同一個規則：上游可能已經在算錢，收全額預扣
+    # 無法確認是否收費，保留原預扣待核。
     assert (usage.status, usage.cost_micro) == ("abandoned", 500)
     assert await h.balance() == CREDIT - 500
 
@@ -588,6 +585,9 @@ def test_reported_upstream_cost_is_validated(value, expected):
 async def test_daily_upstream_limit_stops_new_requests(h):
     """全站今天付給上游的錢（含進行中的預扣）加上這次預扣會超過上限，就不再轉發，也不扣使用者的錢。"""
     key = await setup_user(h)
+    model = h.app.state.settings.models["gpt-test"]
+    model.cost_input_price_micro = 1_000_000
+    model.cost_output_price_micro = 2_000_000
     hold = expected_hold(chat_body())
     # 昨天（台灣時間）的花費不算進今天
     async with h.sm.begin() as s:
@@ -619,7 +619,7 @@ async def test_daily_upstream_limit_counts_holds_in_progress(h):
     with pytest.raises(HoldRejected) as exc:
         await place_hold(h.sm, **args)
     assert exc.value.reason == "daily_limit"
-    await settle(h.sm, first, cost=40, status="ok")  # 結算後改用實際金額 40：40 + 100 沒超過
+    await settle(h.sm, first, cost=40, upstream_cost=40, status="ok")  # 已知上游收 40：40 + 100 沒超過
     second = await place_hold(h.sm, **args)
     await settle(h.sm, second, cost=40, status="ok")
 
@@ -733,15 +733,19 @@ async def test_upstream_key_in_stream_error_event_is_masked(h):
     assert r.status_code == 200
     assert UPSTREAM_SECRET not in r.text
     assert "[已遮蔽]" in r.text
+    assert (await last_usage(h)).status == "upstream_error_body"
 
 
 async def test_upstream_key_in_http_200_error_body_is_masked(h):
-    """有些上游用 HTTP 200 回報錯誤，內容一樣不能夾帶站方 key。沒有用量 → 照規則收全額預扣。"""
+    """有些上游用 HTTP 200 回報錯誤，內容一樣不能夾帶站方 key，必須回傳遮蔽後 502 並保留預扣待複核。"""
     key = await setup_user(h)
     h.upstream.mode = "error200"
     r = await post_chat(h, key, chat_body())
+    assert r.status_code == 502
+    assert r.json()["error"]["code"] == "upstream_error_body"
     assert UPSTREAM_SECRET not in r.text
     assert "[已遮蔽]" in r.text
+    assert (await last_usage(h)).status == "upstream_error_body"
     assert await h.balance() == CREDIT - expected_hold(chat_body())
 
 

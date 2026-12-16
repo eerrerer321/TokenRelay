@@ -20,10 +20,11 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import select
 
-from app.billing import MICRO, HoldRejected, calc_cost, estimate_hold, format_usd, place_hold, settle
+from app.billing import MICRO, HoldRejected, calc_cost, estimate_hold, format_usd, place_hold, settle, upstream_spend_today
 from app.config import ModelConfig, Settings, UpstreamConfig
 from app.models import ApiKey
 from app.security import sha256_hex
+from app.settlement import SettlementIntent, persist_settlement_intent, sanitize_request_id
 
 log = logging.getLogger("relay")
 router = APIRouter(prefix="/v1", tags=["轉發（OpenAI 相容）"])
@@ -56,7 +57,7 @@ NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, 
 # 這些上游錯誤是「請求本身有問題」，把（遮蔽過的）原因告訴使用者；其他錯誤一律改成通用訊息
 CLIENT_ERROR_STATUS = {400, 404, 413, 422}
 # 上游前面的閘道（例如 Cloudflare 的 524）等太久先回逾時，後面的模型可能照樣跑完、照樣收費。
-# 當下無法知道上游有沒有扣錢 → 先收預扣（跟中途斷線一樣），站長對照上游帳單，沒扣錢再用補帳退回
+# 當下無法知道上游有沒有扣錢 → 保留預扣，站長對照上游帳單後在原用量結案
 GATEWAY_TIMEOUT_STATUS = {504, 524}
 KEY_LIKE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}")
 
@@ -405,10 +406,96 @@ def reported_usd_to_micro(value) -> int | None:
     return int((amount * MICRO).to_integral_value(rounding=ROUND_CEILING))
 
 
+def estimate_daily_budget_reserve(
+    settings: Settings,
+    model: ModelConfig,
+    hold: int,
+    *,
+    body_bytes: int = 0,
+    images: int = 0,
+    output_cap: int = 0,
+    has_tools: bool = False,
+    chars: int = 0,
+) -> int | None:
+    """啟用每日上游花費上限時，回傳 max(客戶端預扣, 最壞進價估算)；未啟用時回傳 None。
+
+    進價假設：
+    - 啟用 daily_upstream_limit_usd 時，不得信任售價充當進價，必須明確設定該模型對應的進價欄位；
+    - 文字類模型若設定 cost_cached_input_price_micro，最壞輸入單價取 max(一般進價, 快取進價)；
+    - 圖片模型（image）必須明確設定 cost_image_price_micro（每張進價），未知則回 503 拒絕服務。
+    """
+    if settings.daily_upstream_limit_micro is None:
+        return None
+    if model.kind == "image":
+        cost_image = model.cost_image_price_micro
+        if cost_image is None or cost_image < 0:
+            raise OpenAIError(
+                503,
+                "站方啟用了每日花費上限，但此圖片模型未設定每張進價（cost_image_price_micro），暫停服務",
+                "upstream_cost_not_configured",
+                "server_error",
+            )
+        return max(hold, cost_image)
+
+    if model.cost_input_price_micro is None or model.cost_input_price_micro < 0:
+        raise OpenAIError(
+            503,
+            "站方啟用了每日花費上限，但此模型未設定進價（cost_input_price_micro），暫停服務",
+            "upstream_cost_not_configured",
+            "server_error",
+        )
+    worst_in = model.cost_input_price_micro
+    if model.cost_cached_input_price_micro is not None:
+        if model.cost_cached_input_price_micro < 0:
+            raise OpenAIError(
+                503,
+                "站方啟用了每日花費上限，但此模型快取進價設定無效，暫停服務",
+                "upstream_cost_not_configured",
+                "server_error",
+            )
+        worst_in = max(worst_in, model.cost_cached_input_price_micro)
+
+    if model.kind == "speech":
+        supplier_worst = calc_cost(chars, 0, worst_in, 0)
+    elif model.kind == "embedding":
+        supplier_worst = estimate_hold(body_bytes, 0, 0, 0, worst_in, 0)
+    else:
+        if model.cost_output_price_micro is None or model.cost_output_price_micro < 0:
+            raise OpenAIError(
+                503,
+                "站方啟用了每日花費上限，但此模型未設定輸出進價（cost_output_price_micro），暫停服務",
+                "upstream_cost_not_configured",
+                "server_error",
+            )
+        supplier_worst = estimate_hold(
+            body_bytes, images, model.image_tokens, output_cap, worst_in, model.cost_output_price_micro,
+            has_tools=has_tools,
+        )
+    return max(hold, supplier_worst)
+
+
+def is_error_payload(data: dict) -> bool:
+    """判斷上游回傳（HTTP 200 JSON 或 SSE 事件）是否為錯誤物件（排除正常的 error: null）。"""
+    err = data.get("error")
+    if err is not None and err is not False:
+        return True
+    if data.get("type") in ("error", "response.failed") or data.get("status") == "failed":
+        return True
+    resp_obj = data.get("response")
+    if isinstance(resp_obj, dict):
+        if resp_obj.get("status") == "failed":
+            return True
+        resp_err = resp_obj.get("error")
+        if resp_err is not None and resp_err is not False:
+            return True
+    return False
+
+
 @dataclass
 class StreamProgress:
     usage: Usage | None = None
     completed: bool = False
+    has_error: bool = False
 
 
 class ChatStreamUsage:
@@ -443,12 +530,15 @@ class RelayJob:
     SETTLE_ATTEMPTS = 3
 
     def __init__(self, state, auth: KeyAuth, model: ModelConfig, upstream: UpstreamConfig, content: bytes,
-                 hold: int, usage_id: int, api: ApiFormat = CHAT_API, cost: Callable[[Usage], int] | None = None):
+                 hold: int, usage_id: int, api: ApiFormat = CHAT_API, cost: Callable[[Usage], int] | None = None,
+                 *, budget_reserve: int | None = None):
         self.sm = state.sessionmaker
         self.http: httpx.AsyncClient = state.http
         self.limiter = state.limiter
+        self.settings = state.settings
         self.auth, self.model, self.content = auth, model, content
         self.hold, self.usage_id = hold, usage_id
+        self.reserve = budget_reserve if budget_reserve is not None else hold
         self.api = api
         self._cost = cost
         self.upstream_key = upstream.api_key
@@ -470,6 +560,11 @@ class RelayJob:
             self.url = upstream.base_url.rstrip("/") + api.path
             self.headers["Authorization"] = f"Bearer {upstream.api_key}"
         self.settled = False
+        self.db_settled = False
+        self.intent_persisted = False
+        self.settle_skipped = False
+        self.manual_review_required = False
+        self.upstream_request_id: str | None = None
         self.upstream_reported: dict = {}  # 上游在用量裡附的成本欄位（已從回應拿掉，只給收益試算用）
 
     def cost(self, usage: Usage) -> int:
@@ -481,8 +576,8 @@ class RelayJob:
     def upstream_spend(self, usage: Usage | None) -> tuple[int | None, bool | None, int | None]:
         """（上游收站方多少、是不是估的、用掉多少 opencode Go 方案額度）。只給收益試算，不影響收費。
 
-        上游有回報 cost 就用回報值（opencode Go 額度內是 0，額度另外記）；沒有就用進價 × token 數估算；
-        進價沒填、或按張數計費的圖片 → 不知道（None）。
+        上游有回報 cost 就用回報值（opencode Go 額度內是 0，額度另外記）；沒有就用進價 × token 數或每張進價估算；
+        進價沒填 → 不知道（None）。
         """
         cost = reported_usd_to_micro(self.upstream_reported.get("cost"))
         opencode = self.upstream_reported.get("opencode")
@@ -490,7 +585,14 @@ class RelayJob:
         if cost is not None:
             return cost, False, allowance
         model = self.model
-        if (usage is None or self._cost is not None or model.cost_input_price_micro is None
+        if usage is None:
+            return None, None, allowance
+        if model.kind == "image":
+            cost_image = model.cost_image_price_micro
+            if cost_image is None:
+                return None, None, allowance
+            return usage[1] * cost_image, True, allowance
+        if (self._cost is not None or model.cost_input_price_micro is None
                 or (model.kind == "chat" and model.cost_output_price_micro is None)):
             return None, None, allowance
         estimate = calc_cost(usage[0], usage[1], model.cost_input_price_micro, model.cost_output_price_micro or 0,
@@ -503,11 +605,34 @@ class RelayJob:
             text = text.replace(self.upstream_key, "[已遮蔽]")
         return KEY_LIKE.sub("sk-***", text)[:300]
 
+    async def _check_overrun_alert(self, cost: int, spend: int | None) -> None:
+        if cost > self.hold:
+            log.warning("用量 #%s 實際計費 %s 超過預扣 %s，已依預扣上限結算並標記 over_hold",
+                        self.usage_id, cost, self.hold)
+        if spend is not None and spend > self.reserve:
+            log.warning("用量 #%s 真實上游花費 %s 超出預算保留 %s", self.usage_id, spend, self.reserve)
+        daily_limit = getattr(self.settings, "daily_upstream_limit_micro", None)
+        if daily_limit is not None and ((spend is not None and spend > self.reserve) or cost > self.hold):
+            try:
+                async with self.sm() as s:
+                    total_today = await upstream_spend_today(s)
+            except Exception:
+                log.exception("告警檢查失敗：無法讀取今日上游花費（usage_id=%s）", self.usage_id)
+                return
+            if total_today >= daily_limit:
+                log.error(
+                    "告警：今日上游花費已達或超出每日上限，後續請求將暫停（usage_id=%s, spent_today=%s, limit=%s, spend=%s, reserve=%s）",
+                    self.usage_id, total_today, daily_limit, spend, self.reserve,
+                )
+
     async def finish(self, cost: int, status: str, usage: Usage | None = None,
                      upstream_status: int | None = None) -> None:
         if self.settled:
             return
         self.settled = True
+        prompt_tokens = usage[0] if usage else None
+        completion_tokens = usage[1] if usage else None
+        cached_tokens = usage[2] if usage else None
         try:
             try:
                 spend, estimated, allowance = self.upstream_spend(usage)
@@ -515,43 +640,101 @@ class RelayJob:
                 log.exception("用量 #%s 的上游花費算不出來", self.usage_id)
                 spend = estimated = allowance = None
             with anyio.CancelScope(shield=True):
+                settle_kwargs: dict = {
+                    "cost": cost,
+                    "status": status,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "cached_tokens": cached_tokens,
+                    "upstream_status": upstream_status,
+                    "upstream_cost": spend,
+                    "upstream_cost_estimated": estimated,
+                    "upstream_allowance": allowance,
+                }
+                if self.upstream_request_id is not None:
+                    settle_kwargs["request_id"] = self.upstream_request_id
                 for attempt in range(1, self.SETTLE_ATTEMPTS + 1):
                     try:
-                        await settle(
-                            self.sm, self.usage_id, cost=cost, status=status,
-                            prompt_tokens=usage[0] if usage else None,
-                            completion_tokens=usage[1] if usage else None,
-                            cached_tokens=usage[2] if usage else None,
-                            upstream_status=upstream_status,
-                            upstream_cost=spend, upstream_cost_estimated=estimated, upstream_allowance=allowance,
-                        )
+                        settled = await settle(self.sm, self.usage_id, **settle_kwargs)
+                        if settled:
+                            self.db_settled = True
+                            await self._check_overrun_alert(cost, spend)
+                        else:
+                            self.db_settled = False
+                            self.settle_skipped = True
+                            log.warning("用量 #%s 結算略過（已非 pending 或不存在），intended_status=%s, cost=%s",
+                                        self.usage_id, status, cost)
                         break
                     except Exception:
                         # settle 靠 status='pending' 條件保證冪等，重試不會重複結算
                         if attempt == self.SETTLE_ATTEMPTS:
-                            log.exception("用量 #%s 結算失敗，預扣維持不退，請人工檢查", self.usage_id)
+                            intent = SettlementIntent(
+                                usage_id=self.usage_id,
+                                cost=cost,
+                                status=status,
+                                prompt_tokens=prompt_tokens,
+                                completion_tokens=completion_tokens,
+                                cached_tokens=cached_tokens,
+                                upstream_status=upstream_status,
+                                upstream_cost=spend,
+                                upstream_cost_estimated=estimated,
+                                upstream_allowance=allowance,
+                                request_id=self.upstream_request_id,
+                            )
+                            try:
+                                persist_settlement_intent(self.sm, intent)
+                            except Exception:
+                                self.intent_persisted = False
+                                self.manual_review_required = True
+                                log.critical(
+                                    "用量 #%s 結算失敗且無法寫入本地復原佇列，預扣維持保留並標記待人工複核（status=%s, cost=%s）",
+                                    self.usage_id, status, cost,
+                                )
+                            else:
+                                self.intent_persisted = True
+                                log.error(
+                                    "用量 #%s 結算寫入失敗 %s 次，已寫入本地復原佇列待重啟補結算（status=%s, cost=%s）",
+                                    self.usage_id, self.SETTLE_ATTEMPTS, status, cost,
+                                )
                         else:
                             await anyio.sleep(0.5 * attempt)
         finally:
             self.limiter.release(self.auth.user_id)
 
     async def _send_failed(self, exc: Exception) -> NoReturn:
-        # 請求一定沒送出 → 上游不可能收費，全額退；其他情況（逾時、中途斷線）上游可能已經在算錢 → 不退
+        # 請求一定沒送出 → 上游不可能收費，嘗試全額退；若結算未成功寫入，不可向客戶承諾這次不收費
         if isinstance(exc, NOT_SENT_ERRORS):
             await self.finish(0, "upstream_unreachable")
-            raise OpenAIError(502, "連不到上游，這次不收費", "upstream_unreachable", "api_error") from exc
+            if self.db_settled:
+                raise OpenAIError(502, "連不到上游，這次不收費", "upstream_unreachable", "api_error") from exc
+            if self.intent_persisted:
+                raise OpenAIError(502, "連不到上游，預扣退款尚待補結算，請稍後查詢餘額",
+                                  "upstream_unreachable", "api_error") from exc
+            raise OpenAIError(502, "連不到上游，結算寫入失敗已轉人工複核，預扣暫保留",
+                              "upstream_unreachable", "api_error") from exc
         await self.finish(self.hold, "upstream_broken")
         raise OpenAIError(502, "上游連線中途中斷", "upstream_broken", "api_error") from exc
 
     async def upstream_error(self, status: int, content: bytes) -> NoReturn:
         if status in GATEWAY_TIMEOUT_STATUS:
             await self.finish(self.hold, "upstream_timeout", upstream_status=status)
-            log.warning("上游逾時 HTTP %s（model=%s，用量 #%s），已收預扣，請對照上游帳單確認",
+            log.warning("上游逾時 HTTP %s（model=%s，用量 #%s），保留預扣，請對照上游帳單確認",
                         status, self.model.name, self.usage_id)
-            raise OpenAIError(504, "上游處理逾時：上游可能已經產生費用，這次先收預扣；站長確認上游沒收費會退回",
+            raise OpenAIError(504, "上游處理逾時：上游可能已經產生費用，這次保留預扣；站長確認上游沒收費會退回",
                               "upstream_timeout", "api_error")
         await self.finish(0, "upstream_error", upstream_status=status)
         log.warning("上游回應 HTTP %s（model=%s）", status, self.model.name)
+        if not self.db_settled:
+            suffix = "（預扣退款尚待補結算）" if self.intent_persisted else "（結算寫入失敗，已轉人工複核，預扣暫保留）"
+            if status in CLIENT_ERROR_STATUS:
+                message = self.sanitize(upstream_error_message(content))
+                raise OpenAIError(status, f"上游拒絕這個請求：{message}{suffix}", "upstream_rejected")
+            if status == 429:
+                raise OpenAIError(429, f"上游忙碌或額度受限，請稍後再試{suffix}",
+                                  "upstream_rate_limited", "rate_limit_error")
+            if status in (401, 403):
+                raise OpenAIError(502, f"上游驗證失敗，請通知站長{suffix}", "upstream_auth_error", "api_error")
+            raise OpenAIError(502, f"上游錯誤（HTTP {status}）{suffix}", "upstream_error", "api_error")
         if status in CLIENT_ERROR_STATUS:
             message = self.sanitize(upstream_error_message(content))
             raise OpenAIError(status, f"上游拒絕這個請求：{message}", "upstream_rejected")
@@ -565,9 +748,11 @@ class RelayJob:
         """送出請求並拿到上游的狀態碼與標頭，內文還沒讀。"""
         request = self.http.build_request("POST", self.url, content=self.content, headers=self.headers)
         try:
-            return await self.http.send(request, stream=True)
+            resp = await self.http.send(request, stream=True)
         except httpx.HTTPError as exc:
             await self._send_failed(exc)
+        self.upstream_request_id = sanitize_request_id(resp.headers.get("x-request-id"), self.upstream_key)
+        return resp
 
     async def _fail_from_error_response(self, resp: httpx.Response) -> NoReturn:
         try:
@@ -590,7 +775,7 @@ class RelayJob:
                 raise OpenAIError(502, "上游連線中途中斷", "upstream_broken", "api_error") from exc
             finally:
                 await resp.aclose()
-            # 有些上游在 HTTP 200 的回應裡回報錯誤；跟串流一樣，夾帶站方 key 就先遮掉
+            # 有些上游在 HTTP 200 的回應裡回報錯誤；先遮掉站方 key 再解析
             if self.upstream_key:
                 content = content.replace(self.upstream_key.encode(), "[已遮蔽]".encode())
             try:
@@ -598,8 +783,13 @@ class RelayJob:
             except ValueError:
                 data = None
             if not isinstance(data, dict):
-                await self.finish(self.hold, "bad_upstream_response")
+                await self.finish(self.hold, "bad_upstream_response", upstream_status=resp.status_code)
                 raise OpenAIError(502, "上游回應格式錯誤", "bad_upstream_response", "api_error")
+            if is_error_payload(data):
+                self.upstream_reported = strip_upstream_cost(data)
+                await self.finish(self.hold, "upstream_error_body", self.api.usage_from_json(data),
+                                  upstream_status=resp.status_code)
+                raise OpenAIError(502, "上游回傳錯誤，預扣待核對（詳細內容[已遮蔽]）", "upstream_error_body", "api_error")
             usage = self.api.usage_from_json(data)
             self.upstream_reported = strip_upstream_cost(data)
             if usage is None:
@@ -608,7 +798,7 @@ class RelayJob:
                 await self.finish(self.cost(usage), "ok", usage)
             return JSONResponse(data)
         finally:
-            if not self.settled:  # 任何沒預料到的例外或取消：站方不承擔風險，預扣不退
+            if not self.settled:  # 例外或取消：保留預扣待核
                 await self.finish(self.hold, "error")
 
     async def run_stream(self) -> Response:
@@ -616,6 +806,19 @@ class RelayJob:
             resp = await self._open()
             if resp.status_code >= 400:
                 await self._fail_from_error_response(resp)
+            if "application/json" in resp.headers.get("content-type", "").lower():
+                # 有些上游在串流還沒開始時就回傳單個 JSON 錯誤，不能當作 SSE 原樣轉送。
+                try:
+                    data = json.loads(await resp.aread())
+                except ValueError:
+                    data = None
+                finally:
+                    await resp.aclose()
+                status = "upstream_error_body" if isinstance(data, dict) and is_error_payload(data) else "bad_upstream_response"
+                if isinstance(data, dict):
+                    self.upstream_reported = strip_upstream_cost(data)
+                await self.finish(self.hold, status, upstream_status=resp.status_code)
+                raise OpenAIError(502, "上游未提供串流，預扣待核對", status, "api_error")
         except BaseException:
             if not self.settled:
                 await self.finish(self.hold, "error")
@@ -642,7 +845,15 @@ class RelayJob:
                 raise OpenAIError(502, "上游連線中途中斷", "upstream_broken", "api_error") from exc
             finally:
                 await resp.aclose()
-            # 上游可能用 HTTP 200 回傳夾帶 key 的錯誤 JSON，跟 run_once 一樣先遮掉
+            # 上游可能用 HTTP 200 回傳夾帶 key 的錯誤 JSON，檢查是否為錯誤物件並遮蔽金鑰
+            if content.lstrip().startswith(b"{"):
+                try:
+                    maybe_json = json.loads(content)
+                except ValueError:
+                    maybe_json = None
+                if isinstance(maybe_json, dict) and is_error_payload(maybe_json):
+                    await self.finish(self.hold, "upstream_error_body", upstream_status=resp.status_code)
+                    raise OpenAIError(502, "上游回傳錯誤，預扣待核對（詳細內容[已遮蔽]）", "upstream_error_body", "api_error")
             if self.upstream_key:
                 content = content.replace(self.upstream_key.encode(), "[已遮蔽]".encode())
             await self.finish(self.hold, "ok", usage)
@@ -654,11 +865,25 @@ class RelayJob:
     async def _relay_lines(self, resp: httpx.Response, progress: StreamProgress):
         tracker = self.api.stream_usage()
         async for line in resp.aiter_lines():
+            if line.startswith("event:") and line[6:].strip() in ("error", "response.failed"):
+                progress.has_error = True
+            elif line.startswith("data:"):
+                payload = line[5:].strip()
+                if payload and payload != "[DONE]":
+                    try:
+                        event_obj = json.loads(payload)
+                    except ValueError:
+                        event_obj = None
+                    if isinstance(event_obj, dict) and is_error_payload(event_obj):
+                        progress.has_error = True
             tracker.feed(line)
             if tracker.usage is not None:
                 progress.usage = tracker.usage
             line, removed = strip_upstream_cost_from_sse(line)
             self.upstream_reported.update(removed)
+            if progress.has_error and line.startswith("data:"):
+                yield 'data: {"type":"error","error":{"message":"上游錯誤，預扣待核對[已遮蔽]"}}\n\n'
+                return
             if self.upstream_key and self.upstream_key in line:  # 串流裡的錯誤事件若夾帶站方 key，也不能轉出去
                 line = line.replace(self.upstream_key, "[已遮蔽]")
             yield line + "\n"
@@ -668,11 +893,14 @@ class RelayJob:
         try:
             await resp.aclose()
         finally:
-            if progress.usage is not None:
+            if progress.has_error:
+                # 串流期間出現錯誤事件（含 response.failed）：不可標記為成功，保留預扣待人工複核
+                await self.finish(self.hold, "upstream_error_body", progress.usage, upstream_status=resp.status_code)
+            elif progress.usage is not None:
                 status = "ok" if progress.completed else "interrupted"
                 await self.finish(self.cost(progress.usage), status, progress.usage)
             else:
-                # 沒拿到用量（使用者中途斷線、上游沒給）→ 無法知道實際花多少，預扣全收
+                # 沒拿到用量（使用者中途斷線、上游沒給）→ 保留預扣待核
                 await self.finish(self.hold, "no_usage" if progress.completed else "interrupted")
 
 
@@ -684,16 +912,28 @@ async def chat_completions(request: Request, auth: KeyAuth = Depends(api_key_aut
     model, upstream = load_route(state.settings, body.get("model"))
     upstream_body, output_cap, stream, images = prepare_upstream_body(body, model)
     content = encode_upstream_body(upstream_body)
+    has_tools = bool(upstream_body.get("tools"))
     # 用「實際要送給上游的內容」估算，上游計算 token 的對象就是它
     hold = estimate_hold(len(content), images, model.image_tokens, output_cap,
-                         model.input_price_micro, model.output_price_micro, has_tools=bool(upstream_body.get("tools")))
-    job = await start_job(state, auth, model, upstream, content, hold, stream)
+                         model.input_price_micro, model.output_price_micro, has_tools=has_tools)
+    budget_reserve = estimate_daily_budget_reserve(
+        state.settings, model, hold, body_bytes=len(content), images=images,
+        output_cap=output_cap, has_tools=has_tools,
+    )
+    job = await start_job(state, auth, model, upstream, content, hold, stream, budget_reserve=budget_reserve)
     return await (job.run_stream() if stream else job.run_once())
 
 
 async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: UpstreamConfig, content: bytes, hold: int,
-                    stream: bool, api: ApiFormat = CHAT_API, cost: Callable[[Usage], int] | None = None) -> RelayJob:
+                    stream: bool, api: ApiFormat = CHAT_API, cost: Callable[[Usage], int] | None = None,
+                    *, budget_reserve: int | None = None) -> RelayJob:
     """佔用同時請求數的名額並預扣。之後由 RelayJob 負責結算與歸還名額。"""
+    if state.bound_chain != (state.settings.chain_name, state.settings.resolved_chain_id()):
+        raise OpenAIError(503, "帳本環境不符，暫停服務", "environment_mismatch", "server_error")
+    if state.settings.daily_upstream_limit_micro is not None and budget_reserve is None:
+        raise OpenAIError(
+            503, "站方啟用了每日花費上限，但未提供進價保留估算，暫停服務", "upstream_cost_not_configured", "server_error"
+        )
     limiter = state.limiter
     if not limiter.try_acquire(auth.user_id):
         raise OpenAIError(
@@ -703,10 +943,12 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
         usage_id = await place_hold(
             state.sessionmaker, user_id=auth.user_id, api_key_id=auth.api_key_id,
             model=model.name, stream=stream, hold=hold, upstream=upstream.name,
-            daily_limit=state.settings.daily_upstream_limit_micro,
+            daily_limit=state.settings.daily_upstream_limit_micro, budget_reserve=budget_reserve,
         )
     except HoldRejected as exc:
         limiter.release(auth.user_id)
+        if exc.reason == "over_hold":
+            raise OpenAIError(503, "此模型計費異常，暫停服務待站長對帳", "model_under_review", "server_error") from None
         if exc.reason == "key_revoked":
             raise OpenAIError(401, "API key 無效或已停用", "invalid_api_key", "authentication_error") from None
         if exc.reason == "daily_limit":
@@ -721,4 +963,4 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
         limiter.release(auth.user_id)
         raise
 
-    return RelayJob(state, auth, model, upstream, content, hold, usage_id, api, cost)
+    return RelayJob(state, auth, model, upstream, content, hold, usage_id, api, cost, budget_reserve=budget_reserve)

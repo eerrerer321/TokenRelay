@@ -16,6 +16,7 @@ from app.relay import (
     Usage,
     api_key_auth,
     encode_upstream_body,
+    estimate_daily_budget_reserve,
     load_route,
     parse_json_object,
     read_body_limited,
@@ -103,7 +104,9 @@ async def embeddings(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     content = encode_upstream_body({**body, "model": model.upstream_model})
     # 文字或 token 編號陣列，每個 token 至少佔 1 byte，所以 byte 數就是輸入 token 的上限
     hold = estimate_hold(len(content), 0, 0, 0, model.input_price_micro, 0)
-    job = await start_job(state, auth, model, upstream, content, hold, False, EMBEDDINGS_API)
+    budget_reserve = estimate_daily_budget_reserve(state.settings, model, hold, body_bytes=len(content))
+    job = await start_job(state, auth, model, upstream, content, hold, False, EMBEDDINGS_API,
+                          budget_reserve=budget_reserve)
     return await job.run_once()
 
 
@@ -271,9 +274,15 @@ async def responses(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     # store 一律關掉：站方所有使用者共用同一個上游帳號，上游存下來的對話，別人拿到 ID 就可能讀到
     upstream_body = {**body, "model": model.upstream_model, "max_output_tokens": cap, "store": False}
     content = encode_upstream_body(upstream_body)
+    has_tools = bool(upstream_body.get("tools"))
     hold = estimate_hold(len(content), images, model.image_tokens, cap, model.input_price_micro,
-                         model.output_price_micro, has_tools=bool(upstream_body.get("tools")))
-    job = await start_job(state, auth, model, upstream, content, hold, stream, RESPONSES_API)
+                         model.output_price_micro, has_tools=has_tools)
+    budget_reserve = estimate_daily_budget_reserve(
+        state.settings, model, hold, body_bytes=len(content), images=images,
+        output_cap=cap, has_tools=has_tools,
+    )
+    job = await start_job(state, auth, model, upstream, content, hold, stream, RESPONSES_API,
+                          budget_reserve=budget_reserve)
     return await (job.run_stream() if stream else job.run_once())
 
 
@@ -372,7 +381,7 @@ def anthropic_usage_from(usage) -> Usage | None:
 
 class AnthropicStreamUsage:
     """message_start 帶輸入的用量，message_delta 帶最後的輸出 token 數。兩個都看到才算拿到用量：
-    只看到開頭就斷線的話，輸出數量不明，照「拿不到用量」收全額預扣。"""
+    只看到開頭就斷線的話，輸出數量不明，保留預扣待核對。"""
 
     def __init__(self):
         self.start: dict | None = None
@@ -445,9 +454,15 @@ async def messages(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     cap = output_cap(body.get("max_tokens"), "max_tokens", model.max_output_tokens)  # 思考的 token 也算在裡面
 
     content = encode_upstream_body({**body, "model": model.upstream_model, "max_tokens": cap})
+    has_tools = bool(body.get("tools"))
     hold = estimate_hold(len(content), images, model.image_tokens, cap, model.input_price_micro,
-                         model.output_price_micro, has_tools=bool(body.get("tools")))
-    job = await start_job(state, auth, model, upstream, content, hold, stream, MESSAGES_API)
+                         model.output_price_micro, has_tools=has_tools)
+    budget_reserve = estimate_daily_budget_reserve(
+        state.settings, model, hold, body_bytes=len(content), images=images,
+        output_cap=cap, has_tools=has_tools,
+    )
+    job = await start_job(state, auth, model, upstream, content, hold, stream, MESSAGES_API,
+                          budget_reserve=budget_reserve)
     return await (job.run_stream() if stream else job.run_once())
 
 
@@ -472,13 +487,15 @@ async def generate_image(request: Request, auth: KeyAuth = Depends(api_key_auth)
         raise OpenAIError(400, "只支援 n=1", "unsupported_parameter")
     price = model.image_price_micro
     # 用量 = (0, 圖片張數, 0)；按張數計費。size、quality 會影響上游價格，所以售價要抓最貴的組合（見 README）
-    # HTTP 200 卻一張圖都沒有：上游有沒有收費不確定，照「拿不到用量」收預扣（站方不承擔風險，同 chat 的規則）
+    # HTTP 200 卻一張圖都沒有：上游有沒有收費不確定，保留預扣待核對
     api = ApiFormat("/images/generations",
                     lambda data: (0, len(data["data"]), 0) if isinstance(data.get("data"), list) and data["data"]
                     else None, NoStream)
     # n 明確寫成 1：沒給 n 時，不是每個上游的預設都是 1，多出來的張數會超過預扣
     content = encode_upstream_body({**body, "model": model.upstream_model, "n": 1})
-    job = await start_job(state, auth, model, upstream, content, price, False, api, cost=lambda u: u[1] * price)
+    budget_reserve = estimate_daily_budget_reserve(state.settings, model, price)
+    job = await start_job(state, auth, model, upstream, content, price, False, api,
+                          cost=lambda u: u[1] * price, budget_reserve=budget_reserve)
     return await job.run_once()
 
 
@@ -499,6 +516,8 @@ async def speech(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     chars = len(text) + len(instructions)
     cost = calc_cost(chars, 0, model.input_price_micro, 0)  # 按字元數計費，送出前就知道金額
     content = encode_upstream_body({**body, "model": model.upstream_model})
+    budget_reserve = estimate_daily_budget_reserve(state.settings, model, cost, chars=chars)
     job = await start_job(state, auth, model, upstream, content, cost, False,
-                          ApiFormat("/audio/speech", lambda data: None, NoStream))
+                          ApiFormat("/audio/speech", lambda data: None, NoStream),
+                          budget_reserve=budget_reserve)
     return await job.run_binary((chars, 0, 0))

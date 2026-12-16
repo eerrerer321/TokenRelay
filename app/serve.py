@@ -75,6 +75,25 @@ def _proxy_app(app: ASGIApp) -> ASGIApp:
     return ProxyHeadersMiddleware(_public_app(app), trusted_hosts="127.0.0.1")
 
 
+async def _run_server(server: uvicorn.Server):
+    # 子工作直接拋 SystemExit 會中斷整個事件迴圈；先交給父工作關閉兩個入口。
+    try:
+        await server.serve()
+    except SystemExit as exc:
+        return exc
+    if not server.started:
+        raise RuntimeError("伺服器在啟動完成前意外結束")
+
+
+async def _await_task_outcome(task: asyncio.Task) -> BaseException | None:
+    try:
+        return await task
+    except asyncio.CancelledError:
+        return None
+    except BaseException as exc:
+        return exc
+
+
 async def serve(cert_check_seconds: float, public_proxy_port: int | None = None) -> None:
     settings = load_settings(CONFIG_PATH)
     if public_proxy_port is not None and (
@@ -83,25 +102,11 @@ async def serve(cert_check_seconds: float, public_proxy_port: int | None = None)
         raise ConfigError("--public-proxy-port 必須是 1～65535，且不可與本機後台埠相同")
     app = create_app(settings, config_path=CONFIG_PATH)
 
-    # 本機入口負責啟動／關閉資料庫和掃鏈程式；公開入口共用同一個 app。
-    local = uvicorn.Server(_config(app, "127.0.0.1", settings.server_local_port, lifespan="on"))
-    local_task = asyncio.create_task(local.serve())
-    while not local.started:
-        if local_task.done():  # 啟動失敗（例如埠被占用）：把錯誤丟出來
-            await local_task
-            return
-        await asyncio.sleep(0.1)
-    log.info("後台：http://localhost:%s/admin（只有這台電腦能開）", settings.server_local_port)
-
-    if public_proxy_port is None and not settings.server_https_port:
-        log.warning("[server] https_port = 0：沒有開對外的 HTTPS 入口")
-        await local_task
-        return
-
-    watcher = None
+    public_config: uvicorn.Config | None = None
+    certfile = keyfile = ""
     if public_proxy_port is not None:
         public_config = _config(_proxy_app(app), "127.0.0.1", public_proxy_port, lifespan="off")
-    else:
+    elif settings.server_https_port:
         certfile, keyfile = settings.server_ssl_certfile, settings.server_ssl_keyfile
         for name, path in (("ssl_certfile", certfile), ("ssl_keyfile", keyfile)):
             if not path or not Path(path).is_file():
@@ -110,20 +115,69 @@ async def serve(cert_check_seconds: float, public_proxy_port: int | None = None)
         public_config = _config(_public_app(app), settings.server_host, settings.server_https_port, lifespan="off",
                                 ssl_certfile=certfile, ssl_keyfile=keyfile)
         public_config.load()  # 先載入，才拿得到 SSLContext 做續簽後的重新載入
-        watcher = asyncio.create_task(watch_certificate(public_config.ssl, certfile, keyfile, cert_check_seconds))
 
-    public = uvicorn.Server(public_config)
-    public_task = asyncio.create_task(public.serve())
+    # 本機入口負責啟動／關閉資料庫和掃鏈程式；公開入口共用同一個 app。
+    local = uvicorn.Server(_config(app, "127.0.0.1", settings.server_local_port, lifespan="on"))
+    local_task = asyncio.create_task(_run_server(local))
+
+    watcher: asyncio.Task | None = None
+    public: uvicorn.Server | None = None
+    public_task: asyncio.Task | None = None
+    first_error: BaseException | None = None
+    cancelled = False
+
     try:
-        await asyncio.wait({local_task, public_task}, return_when=asyncio.FIRST_COMPLETED)
+        while not local.started:
+            if local_task.done():  # 啟動失敗（例如埠被占用）：把錯誤丟出來
+                exc = await _await_task_outcome(local_task)
+                if exc is not None:
+                    raise exc
+                raise RuntimeError("本機伺服器在啟動完成前意外結束")
+            await asyncio.sleep(0.05)
+        log.info("後台：http://localhost:%s/admin（只有這台電腦能開）", settings.server_local_port)
+
+        if public_config is None:
+            log.warning("[server] https_port = 0：沒有開對外的 HTTPS 入口")
+            exc = await _await_task_outcome(local_task)
+            if exc is not None:
+                raise exc
+            return
+
+        if public_proxy_port is None:
+            watcher = asyncio.create_task(watch_certificate(public_config.ssl, certfile, keyfile, cert_check_seconds))
+
+        public = uvicorn.Server(public_config)
+        public_task = asyncio.create_task(_run_server(public))
+        done, _ = await asyncio.wait({local_task, public_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    first_error = exc
+                    break
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     finally:
-        # 先關對外入口，再關本機入口（它會收掉資料庫連線和掃鏈程式）
+        # 先關憑證監視與對外入口，再關本機入口（它會收掉資料庫連線和掃鏈程式）
         if watcher is not None:
             watcher.cancel()
-        public.should_exit = True
-        await asyncio.gather(public_task, return_exceptions=True)
+            await asyncio.gather(watcher, return_exceptions=True)
+
+        shutdown_errors: list[BaseException] = []
+        if public is not None and public_task is not None:
+            public.should_exit = True
+            if (err := await _await_task_outcome(public_task)) is not None:
+                shutdown_errors.append(err)
+
         local.should_exit = True
-        await asyncio.gather(local_task, return_exceptions=True)
+        if (err := await _await_task_outcome(local_task)) is not None:
+            shutdown_errors.append(err)
+
+        if not cancelled:
+            err_to_raise = first_error or (shutdown_errors[0] if shutdown_errors else None)
+            if err_to_raise is not None:
+                raise err_to_raise
 
 
 def main() -> None:

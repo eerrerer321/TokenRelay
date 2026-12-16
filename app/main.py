@@ -7,18 +7,23 @@ from functools import partial
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import select
 
 from app import accounts, admin, apis, deposits, relay
 from app.billing import ConcurrencyLimiter, settle_abandoned_holds
 from app.chain import ChainWatcher
 from app.config import CONFIG_PATH, Settings, load_settings
 from app.db import create_tables, make_engine, make_sessionmaker
+from app.instance_lock import instance_lock
 from app.mailer import smtp_send
 from app.security import WEB_SECURITY_HEADERS, LoginGuard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# 節點網址可能把金鑰放在路徑或查詢參數；不要將整個請求網址寫入排程日誌。
+for logger_name in ("httpx", "httpcore"):
+    logging.getLogger(logger_name).setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -52,16 +57,26 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        engine = make_engine(settings.database_url)
+        try:
+            async with instance_lock(engine):
+                recovery_key = await create_tables(engine, settings)
+                async with runtime(app, engine, recovery_key):
+                    yield
+        finally:
+            await engine.dispose()
+
+    @asynccontextmanager
+    async def runtime(app: FastAPI, engine, recovery_key):
         state = app.state
         state.settings = settings
         state.config_path = config_path
         state.config_lock = asyncio.Lock()  # 後台同時改兩次設定檔時排隊，不會互相蓋掉
-        engine = make_engine(settings.database_url)
-        await create_tables(engine)
-        state.sessionmaker = make_sessionmaker(engine)
-        abandoned = await settle_abandoned_holds(state.sessionmaker)
-        if abandoned:
-            log.warning("上次關機時有 %s 筆請求還沒結算，已照預扣金額收費（狀態 abandoned）", abandoned)
+        state.bound_chain = (settings.chain_name, settings.resolved_chain_id())
+        state.sessionmaker = make_sessionmaker(engine, recovery_key=recovery_key)
+        recovered = await settle_abandoned_holds(state.sessionmaker)
+        if recovered:
+            log.warning("已處理 %s 筆遺留預扣，請至後台核對未結案項目", recovered)
         state.limiter = ConcurrencyLimiter(settings.max_concurrent_per_user)
         state.login_guard = LoginGuard(settings.login_max_failures, settings.login_lock_minutes * 60)
         # 忘記密碼的申請次數（每次申請都算，不只失敗）；測試會把 send_mail 換成假的
@@ -84,7 +99,6 @@ def create_app(
                     await task
             await state.http.aclose()
             await rpc_http.aclose()
-            await engine.dispose()
 
     app = FastAPI(title="AI 模型轉發站", lifespan=lifespan)
     app.add_exception_handler(relay.OpenAIError, relay.openai_error_handler)
@@ -97,6 +111,18 @@ def create_app(
     @app.get("/health", tags=["系統"])
     async def health():
         return {"ok": True}
+
+    @app.get("/ready", tags=["系統"])
+    async def ready(response: Response):
+        try:
+            async with app.state.sessionmaker() as session:
+                await asyncio.wait_for(session.execute(select(1)), timeout=3)
+            ok = app.state.watcher is None or app.state.watcher.is_ready()
+        except Exception:
+            ok = False
+        if not ok:
+            response.status_code = 503
+        return {"ok": ok}
 
     # 一定要放最後：上面的 API 路由優先，其他路徑才交給網頁檔案
     app.mount("/", WebFiles(directory=STATIC_DIR, html=True), name="web")

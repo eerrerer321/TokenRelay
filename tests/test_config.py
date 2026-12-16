@@ -173,3 +173,51 @@ def test_daily_limit_and_smtp_mistakes_are_reported(tmp_path, text, expected):
     with pytest.raises(ConfigError) as exc:
         load_settings(write(tmp_path, text + VALID))
     assert expected in str(exc.value)
+
+
+def test_chain_id_defaults_known_custom_and_disabled(tmp_path):
+    # 預設為 None；已知鏈名稱會解析出對應 chain_id
+    default_s = load_settings(write(tmp_path, VALID))
+    assert default_s.chain_id is None
+    assert default_s.resolved_chain_id() == 97
+    assert not default_s.chain_enabled
+
+    # 停用鏈時即使使用自訂名稱、不填 chain_id 也能正常載入（不破壞無鏈模式）
+    disabled_custom = load_settings(write(tmp_path, "[chain]\nname = custom-chain\n" + VALID))
+    assert not disabled_custom.chain_enabled
+    assert disabled_custom.chain_id is None
+    assert disabled_custom.resolved_chain_id() is None
+
+    # 已知鏈 bsc -> 56
+    bsc = load_settings(write(
+        tmp_path,
+        "[chain]\nname = bsc\nrpc_url = https://rpc.example\nreceive_address = 0x" + "ab" * 20 + "\n"
+        "[token:USDT]\ncontract = 0x" + "01" * 20 + "\n" + VALID,
+    ))
+    assert bsc.chain_id is None and bsc.resolved_chain_id() == 56 and bsc.chain_enabled
+
+    # 啟用自訂鏈時明確提供 chain_id 即可通過
+    custom = load_settings(write(
+        tmp_path,
+        "[chain]\nname = polygon\nchain_id = 137\nrpc_url = https://rpc.example\n"
+        "receive_address = 0x" + "ab" * 20 + "\n[token:USDT]\ncontract = 0x" + "01" * 20 + "\n" + VALID,
+    ))
+    assert custom.chain_id == 137 and custom.resolved_chain_id() == 137 and custom.chain_enabled
+
+
+@pytest.mark.parametrize("chain_extra, expected", [
+    ("name = polygon\n", "[chain] chain_id：使用自訂鏈時必須填寫 chain_id"),
+    ("name = bsc\nchain_id = 97\n", "[chain] chain_id：已知鏈 bsc 的 chain_id 應為 56"),
+    ("name = bsc-testnet\nchain_id = 56\n", "[chain] chain_id：已知鏈 bsc-testnet 的 chain_id 應為 97"),
+    ("chain_id = 0\n", "[chain] chain_id：必須大於 0"),
+    ("chain_id = abc\n", "[chain] chain_id：必須是整數"),
+], ids=["custom-missing-id", "bsc-mismatch", "testnet-mismatch", "zero-chain-id", "text-chain-id"])
+def test_chain_id_mistakes_are_reported(tmp_path, chain_extra, expected):
+    text = (
+        "[chain]\n" + chain_extra +
+        "rpc_url = https://rpc.example\nreceive_address = 0x" + "ab" * 20 + "\n"
+        "[token:USDT]\ncontract = 0x" + "01" * 20 + "\n" + VALID
+    )
+    with pytest.raises(ConfigError) as exc:
+        load_settings(write(tmp_path, text))
+    assert expected in str(exc.value)

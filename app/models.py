@@ -11,6 +11,18 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base, utcnow
 
 
+class DatabaseIdentity(Base):
+    """一個資料庫只能服務一個環境；切換鏈時必須改用獨立資料庫。"""
+
+    __tablename__ = "database_identity"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chain: Mapped[str] = mapped_column(String(32))
+    chain_id: Mapped[int | None] = mapped_column(BigInteger)
+    recovery_key: Mapped[str] = mapped_column(String(32))
+    schema_version: Mapped[int]
+
+
 class User(Base):
     __tablename__ = "users"
 

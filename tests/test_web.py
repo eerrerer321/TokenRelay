@@ -3,9 +3,11 @@
 import re
 
 import pytest
+from sqlalchemy import select
 
 from app.admin import ADMIN_STATIC
 from app.main import STATIC_DIR
+from app.models import ApiKey, UsageLog
 from tests.conftest import RECEIVE, USDC, USDT, UPSTREAM_SECRET, auth
 
 
@@ -110,3 +112,57 @@ def test_frontend_never_injects_html(js_file, html_file):
     html = html_file.read_text(encoding="utf-8")
     assert not re.search(r"<script(?![^>]*\bsrc=)", html), "不能有 inline script（CSP 會擋，也代表寫法不安全）"
     assert not re.search(r"\son[a-z]+\s*=", html), "不能用 onclick= 這類 inline 事件"
+
+
+async def test_usage_api_returns_expected_fields_and_statuses(h):
+    """/api/usage 回傳的欄位名稱與前端 app.js 使用的一致，並能回傳各種結算／人工審核狀態。"""
+    session_token, _ = await h.user_with_key()
+    statuses = [
+        "ok", "over_hold", "upstream_error_body", "reviewed", "refunded",
+        "upstream_timeout", "no_usage", "abandoned", "interrupted",
+        "upstream_broken", "bad_upstream_response", "error",
+    ]
+    async with h.sm.begin() as s:
+        key_row = (await s.execute(select(ApiKey.id, ApiKey.user_id))).one()
+        for status in statuses:
+            s.add(UsageLog(
+                user_id=key_row.user_id, api_key_id=key_row.id, model="gpt-test", upstream="fake",
+                stream=False, hold_micro=1000, cost_micro=1000 if status != "refunded" else 0, status=status,
+            ))
+
+    r = await h.client.get("/api/usage?limit=50", headers=auth(session_token))
+    assert r.status_code == 200
+    rows = r.json()
+    assert {row["status"] for row in rows} == set(statuses)
+    expected_keys = {
+        "id", "model", "stream", "status",
+        "prompt_tokens", "completion_tokens", "hold_usd", "cost_usd", "created_at",
+    }
+    for row in rows:
+        assert set(row) == expected_keys
+
+
+def test_app_js_usage_statuses_and_awaiting_verification():
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    for status in ("over_hold", "upstream_error_body", "reviewed", "refunded"):
+        assert re.search(rf"\b{status}\s*:", js), f"USAGE_STATUS 缺少 {status}"
+
+    match = re.search(r"USAGE_AWAITING_VERIFICATION\s*=\s*new Set\(\[(.*?)\]\)", js, re.S)
+    assert match is not None
+    awaiting = set(re.findall(r'"([a-z_]+)"', match.group(1)))
+    assert awaiting == {
+        "upstream_timeout", "no_usage", "abandoned", "interrupted",
+        "upstream_broken", "bad_upstream_response", "upstream_error_body", "error", "over_hold",
+    }
+    assert "usageStatusBadge(u.status)" in js
+    for field in ("created_at", "model", "stream", "status", "prompt_tokens", "completion_tokens", "hold_usd", "cost_usd"):
+        assert f"u.{field}" in js
+
+
+def test_app_js_auth_401_and_stale_token_handling():
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "err.status === 401 && !getToken()" not in js
+    assert "err.sessionExpired" in js
+    assert "getToken() === sentToken" in js
+    for auth_path in ("/api/login", "/api/register", "/api/password-forgot", "/api/password-reset"):
+        assert re.search(rf'api\(\s*"{re.escape(auth_path)}"[^;]*\bauth:\s*false\b', js, re.S), auth_path

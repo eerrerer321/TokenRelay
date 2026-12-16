@@ -1,10 +1,11 @@
 import os
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.billing import change_balance
 from app.config import ModelConfig, Settings, TokenConfig, UpstreamConfig
@@ -25,6 +26,11 @@ class Harness:
     client: httpx.AsyncClient
     upstream: FakeUpstream
     chain: FakeChain
+    lifespan: AsyncExitStack
+
+    async def restart(self):
+        await self.lifespan.aclose()
+        await self.lifespan.enter_async_context(self.app.router.lifespan_context(self.app))
 
     @property
     def sm(self):
@@ -127,18 +133,21 @@ async def h(tmp_path):
         rpc_transport=httpx.MockTransport(chain.handle),
         start_watcher=False,
     )
-    async with app.router.lifespan_context(app):
+    async with AsyncExitStack() as lifespan:
+        await lifespan.enter_async_context(app.router.lifespan_context(app))
         if os.environ.get("TEST_DATABASE_URL"):
             await _reset_postgres(app)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            harness = Harness(app, client, upstream, chain)
+            harness = Harness(app, client, upstream, chain, lifespan)
             yield harness
             await harness.assert_invariants()
 
 
 async def _reset_postgres(app: FastAPI) -> None:
-    from app.db import Base
-
+    # 測試資料使用固定的首筆 ID；連同序號一起重設，保留 database_identity。
     async with app.state.sessionmaker.begin() as s:
-        for table in reversed(Base.metadata.sorted_tables):
-            await s.execute(table.delete())
+        await s.execute(text(
+            "TRUNCATE users, web_sessions, password_resets, api_keys, usage_logs, ledger, "
+            "deposit_orders, chain_transfers, chain_cursors, manual_adjustments, usage_resolutions, "
+            "deposit_order_targets, usage_references, usage_overages, daily_budget_reserves RESTART IDENTITY"
+        ))

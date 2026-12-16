@@ -142,6 +142,8 @@ class SettlementIntent:
     upstream_cost_estimated: bool | None = None
     upstream_allowance: int | None = None
     request_id: str | None = None
+    referral_rate_bp: int | None = None
+    referral_monthly_cap_micro: int | None = None
 
 
 def database_key(sm: async_sessionmaker) -> str:
@@ -227,6 +229,12 @@ def _parse_intent_payload(raw: bytes, expected_db_key: str) -> SettlementIntent:
         raise ValueError("cost 無效")
     if not isinstance(status, str) or status not in REVIEW_STATUSES | {"ok", "upstream_error", "upstream_unreachable"}:
         raise ValueError("status 無效")
+    referral_rate_bp = _opt_int(data.get("referral_rate_bp"))
+    if referral_rate_bp is not None and not 0 <= referral_rate_bp <= 10_000:
+        raise ValueError("referral_rate_bp 無效")
+    referral_monthly_cap_micro = _opt_int(data.get("referral_monthly_cap_micro"))
+    if referral_monthly_cap_micro is not None and referral_monthly_cap_micro < 0:
+        raise ValueError("referral_monthly_cap_micro 無效")
     return SettlementIntent(
         usage_id=usage_id,
         cost=cost,
@@ -239,6 +247,8 @@ def _parse_intent_payload(raw: bytes, expected_db_key: str) -> SettlementIntent:
         upstream_cost_estimated=_opt_bool(data.get("upstream_cost_estimated")),
         upstream_allowance=_opt_int(data.get("upstream_allowance")),
         request_id=sanitize_request_id(data.get("request_id")),
+        referral_rate_bp=referral_rate_bp,
+        referral_monthly_cap_micro=referral_monthly_cap_micro,
     )
 
 

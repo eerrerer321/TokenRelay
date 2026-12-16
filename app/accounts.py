@@ -17,11 +17,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
+from app import referrals
 from app.billing import format_usd
 from app.config import EMAIL_RE
 from app.mailer import reset_message
-from app.db import utcnow
-from app.models import ApiKey, Ledger, PasswordReset, UsageLog, User, WebSession
+from app.db import taiwan_month_start, utcnow
+from app.models import ApiKey, Ledger, PasswordReset, ReferralCommission, UsageLog, User, WebSession
 from app.security import (
     DUMMY_PASSWORD_HASH,
     hash_password,
@@ -87,21 +88,42 @@ class KeyCreateIn(BaseModel):
 @router.post("/register", status_code=201)
 async def register(body: RegisterIn, request: Request):
     settings = request.app.state.settings
+    sm = request.app.state.sessionmaker
     ip_key = f"ip:{client_ip(request)}"
     check_not_locked(request, ip_key)  # 擋一直猜邀請碼
-    if not settings.invite_code or not hmac.compare_digest(body.invite_code.encode(), settings.invite_code.encode()):
+    raw_code = body.invite_code.strip()
+
+    def reject_code():
         request.app.state.login_guard.record_failure(ip_key)
         raise HTTPException(403, "邀請碼錯誤，或註冊未開放")
+
+    if not settings.invite_code or not raw_code:
+        reject_code()
+    site_code = hmac.compare_digest(raw_code.encode(), settings.invite_code.encode())
+    inviter_id = None
+    if not site_code:
+        # 先擋無效碼，避免白做昂貴的密碼雜湊；站長碼保留原本的大小寫規則。
+        if referrals.normalize_code(raw_code) == referrals.normalize_code(settings.invite_code):
+            reject_code()
+        async with sm() as session:
+            inviter_id = await referrals.code_owner(session, raw_code)
+        if inviter_id is None:
+            reject_code()
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(400, "email 格式錯誤")
     password_hash = await anyio.to_thread.run_sync(hash_password, body.password)
     try:
-        async with request.app.state.sessionmaker.begin() as session:
+        async with sm.begin() as session:
+            if inviter_id is not None and await referrals.code_owner(session, raw_code) != inviter_id:
+                reject_code()  # 密碼雜湊期間可能停用，與建立帳號同交易確認
             user = User(email=email, password_hash=password_hash)
             session.add(user)
             await session.flush()
             user_id = user.id
+            if inviter_id is not None:
+                await referrals.attach(session, user_id, inviter_id)
+            await referrals.ensure_code(session, user_id, reserved=settings.invite_code)
     except IntegrityError:
         raise HTTPException(409, "這個 email 已經註冊過") from None
     return {"id": user_id, "email": email}
@@ -268,6 +290,45 @@ async def me(user: User = Depends(current_user)):
             "balance_micro": user.balance_micro}
 
 
+def referral_settings(settings) -> dict:
+    cap = settings.referral_monthly_cap_micro
+    return {"rate_percent": referrals.format_rate(settings.referral_rate_bp),
+            "monthly_cap_usd": None if cap is None else format_usd(cap),
+            "registration_open": bool(settings.invite_code)}
+
+
+@router.get("/referral")
+async def referral_summary(request: Request, user: User = Depends(current_user)):
+    """自己的邀請碼、邀請了幾個人、拿了多少回饋、最近的明細。"""
+    settings = request.app.state.settings
+    month_start = taiwan_month_start(utcnow())
+    async with request.app.state.sessionmaker.begin() as session:
+        code = await referrals.ensure_code(session, user.id, reserved=settings.invite_code)
+        active = (code != referrals.normalize_code(settings.invite_code)
+                  and await referrals.code_owner(session, code) == user.id)
+        invited = await referrals.invited_count(session, user.id)
+        earned = await referrals.earned_micro(session, user.id)
+        this_month = await referrals.monthly_earned_micro(session, user.id, month_start)
+        rows = (await session.execute(
+            select(ReferralCommission.amount_micro, ReferralCommission.reversed_micro,
+                   ReferralCommission.created_at, ReferralCommission.rate_bp)
+            .where(ReferralCommission.inviter_id == user.id)
+            .order_by(ReferralCommission.id.desc())
+            .limit(100)
+        )).all()
+    return {
+        "code": code,
+        **referral_settings(settings),
+        "code_active": active,
+        "invited": invited,
+        "earned_usd": format_usd(earned),
+        "this_month_usd": format_usd(this_month),
+        "commissions": [{"amount_usd": format_usd(amount - reversed_micro), "created_at": iso_utc(created_at),
+                         "rate_percent": referrals.format_rate(rate)}
+                        for amount, reversed_micro, created_at, rate in rows],
+    }
+
+
 @router.get("/keys")
 async def list_keys(request: Request, user: User = Depends(current_user)):
     async with request.app.state.sessionmaker() as session:
@@ -328,9 +389,10 @@ async def list_model_prices(request: Request, _user: User = Depends(current_user
          "output_price_usd": usd(m.output_price_micro if m.kind == "chat" else None),
          "image_price_usd": usd(m.image_price_micro if m.kind == "image" else None),
          "max_output_tokens": m.max_output_tokens, "accepts_images": m.kind == "chat" and m.image_tokens > 0,
-         # 工具設定頁用：Codex 要 /v1/responses、Claude Code 要 /v1/messages，看上游有沒有開
-         "responses": m.kind == "chat" and settings.upstreams[m.upstream].responses,
-         "messages": m.kind == "chat" and bool(settings.upstreams[m.upstream].anthropic_base_url)}
+         "tools": m.kind == "chat" and m.tools,
+         # 工具設定頁用：Codex 要 /v1/responses、Claude Code 要 /v1/messages，看上游有沒有開；兩者都要能呼叫工具
+         "responses": m.kind == "chat" and m.tools and settings.upstreams[m.upstream].responses,
+         "messages": m.kind == "chat" and m.tools and bool(settings.upstreams[m.upstream].anthropic_base_url)}
         for name, m in sorted(models.items())
     ]
 
@@ -364,7 +426,9 @@ async def list_ledger(request: Request, limit: int = 50, user: User = Depends(cu
             select(Ledger).where(Ledger.user_id == user.id).order_by(Ledger.id.desc()).limit(limit)
         )).scalars().all()
     return [
-        {"id": e.id, "amount_usd": format_usd(e.amount_micro), "kind": e.kind, "ref": e.ref,
+        {"id": e.id, "amount_usd": format_usd(e.amount_micro), "kind": e.kind,
+         # 回饋的內部參考指向另一位使用者的請求，只有站方核帳時才需要。
+         "ref": "" if e.kind in ("referral", "referral_reverse") else e.ref,
          "created_at": iso_utc(e.created_at)}
         for e in rows
     ]

@@ -6,7 +6,8 @@ from datetime import timedelta
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import inspect, select
+from sqlalchemy.exc import OperationalError
 
 from app import cli, relay
 from app.billing import HoldRejected, place_hold, settle, upstream_spend_today
@@ -14,7 +15,7 @@ from app.chain import RpcError
 from app.config import Settings
 from app.db import Base, create_tables, make_engine, make_sessionmaker, utcnow
 from app.main import create_app
-from app.models import ApiKey, ChainCursor, Ledger, UsageLog, User
+from app.models import ApiKey, ChainCursor, DatabaseIdentity, Ledger, ReferralCode, UsageLog, User
 from app.operations import check_operations
 from app.reconciliation import list_review_queue, resolve_usage
 from tests.conftest import auth
@@ -194,30 +195,171 @@ async def test_bound_database_rejects_other_network_before_serving(tmp_path):
             assert (await s.execute(select(User.balance_micro))).scalar_one() == 100
 
 
-async def test_migration_requires_matching_chain_and_preserves_ledger(tmp_path):
-    settings = Settings(database_url=f"sqlite+aiosqlite:///{(tmp_path / 'legacy.db').as_posix()}")
+@pytest.mark.parametrize("version, count", [(None, 9), (1, 16), (2, 19)])
+async def test_migration_requires_matching_chain_and_preserves_ledger(tmp_path, monkeypatch, version, count):
+    settings = Settings(database_url=f"sqlite+aiosqlite:///{(tmp_path / 'legacy.db').as_posix()}",
+                        chain_name="test", chain_id=97)
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
     engine = make_engine(settings.database_url)
     legacy = {"users", "ledger", "usage_logs", "api_keys", "chain_cursors", "chain_transfers",
               "deposit_orders", "web_sessions", "password_resets"}
+    if version:
+        legacy = set(Base.metadata.tables) - {"referral_terms", "referral_months"}
+        if version == 1:
+            legacy -= {"referral_codes", "referrals", "referral_commissions"}
+    assert len(legacy) == count
     sm = make_sessionmaker(engine)
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all, tables=[Base.metadata.tables[t] for t in legacy])
         async with sm.begin() as s:
+            if version:
+                s.add(DatabaseIdentity(id=1, chain="test", chain_id=97, schema_version=version,
+                                       recovery_key="original-key"))
             s.add(ChainCursor(chain=settings.chain_name, last_head=100, last_block=90))
             user = User(email="old@example.com", password_hash="fake", balance_micro=123)
             s.add(user)
             await s.flush()
             s.add(Ledger(user_id=user.id, amount_micro=123, kind="adjust", ref="old"))
+            if version == 2:
+                s.add(ReferralCode(user_id=user.id, code="OLDCODE"))
         with pytest.raises(RuntimeError, match="bind-environment"):
             await create_tables(engine, settings)
-        with pytest.raises(RuntimeError, match="其他鏈"):
+        with pytest.raises(RuntimeError, match="獨立資料庫" if version else "其他鏈"):
             await create_tables(engine, settings.model_copy(update={"chain_name": "other"}), adopt=True)
-        await create_tables(engine, settings, adopt=True)
-        await create_tables(engine, settings)
+        if version:
+            with pytest.raises(RuntimeError, match="獨立資料庫"):
+                await create_tables(engine, settings.model_copy(update={"chain_id": 56}), adopt=True)
+        async with engine.begin() as conn:
+            assert set(await conn.run_sync(lambda c: inspect(c).get_table_names())) == legacy
+        await cli._run(cli.build_parser().parse_args(["bind-environment", "--chain", "test"]))
+        key = await create_tables(engine, settings)
+        assert key and (not version or key == "original-key")
+        async with engine.begin() as conn:
+            names = set(await conn.run_sync(lambda c: inspect(c).get_table_names()))
+            assert names == set(Base.metadata.tables) and len(names) == 21
         async with sm() as s:
+            identity = await s.get(DatabaseIdentity, 1)
+            assert (identity.schema_version, identity.chain, identity.chain_id, identity.recovery_key) == (
+                3, "test", 97, key)
             assert (await s.execute(select(User.balance_micro))).scalar_one() == 123
             assert (await s.execute(select(Ledger.amount_micro))).scalar_one() == 123
             assert (await s.execute(select(ChainCursor.last_head))).scalar_one() == 100
+            if version == 2:
+                assert (await s.execute(select(ReferralCode.code))).scalar_one() == "OLDCODE"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("version, omitted, message", [
+    (None, {"database_identity"}, "版本混搭"),
+    (1, {"referral_codes", "referrals", "referral_commissions", "referral_terms", "referral_months",
+         "ledger"}, "ledger"),
+    (1, {"referral_terms", "referral_months"}, "版本混搭"),
+    (2, {"referral_terms", "referral_months", "referral_commissions"}, "referral_commissions"),
+    (2, {"referral_months"}, "版本混搭"),
+    (3, {"referral_terms"}, "referral_terms"),
+    (4, set(), "版本不相容"),
+])
+async def test_bad_schema_cannot_be_repaired_by_bind(tmp_path, version, omitted, message):
+    settings = Settings(database_url=f"sqlite+aiosqlite:///{(tmp_path / 'bad.db').as_posix()}")
+    engine = make_engine(settings.database_url)
+    sm = make_sessionmaker(engine)
+    tables = set(Base.metadata.tables) - omitted
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=[Base.metadata.tables[t] for t in tables])
+        if version is not None:
+            async with sm.begin() as s:
+                s.add(DatabaseIdentity(id=1, chain=settings.chain_name, chain_id=settings.resolved_chain_id(),
+                                       schema_version=version, recovery_key="original-key"))
+        with pytest.raises(RuntimeError, match=message):
+            await create_tables(engine, settings, adopt=True)
+        async with engine.begin() as conn:
+            assert set(await conn.run_sync(lambda c: inspect(c).get_table_names())) == tables
+        if version is not None:
+            async with sm() as s:
+                assert (await s.get(DatabaseIdentity, 1)).schema_version == version
+    finally:
+        await engine.dispose()
+
+
+async def test_migration_rolls_back_when_a_new_table_name_is_taken(tmp_path):
+    settings = Settings(database_url=f"sqlite+aiosqlite:///{(tmp_path / 'blocked.db').as_posix()}")
+    engine = make_engine(settings.database_url)
+    sm = make_sessionmaker(engine)
+    tables = set(Base.metadata.tables) - {"referral_terms", "referral_months"}
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=[Base.metadata.tables[t] for t in tables])
+            await conn.exec_driver_sql("CREATE VIEW referral_terms AS SELECT id FROM users")
+        async with sm.begin() as s:
+            s.add(DatabaseIdentity(id=1, chain=settings.chain_name, chain_id=settings.resolved_chain_id(),
+                                   schema_version=2, recovery_key="original-key"))
+        with pytest.raises(OperationalError, match="referral_terms"):
+            await create_tables(engine, settings, adopt=True)
+        async with engine.begin() as conn:
+            assert set(await conn.run_sync(lambda c: inspect(c).get_table_names())) == tables
+        async with sm() as s:
+            identity = await s.get(DatabaseIdentity, 1)
+            assert (identity.schema_version, identity.recovery_key) == (2, "original-key")
+    finally:
+        await engine.dispose()
+
+
+async def test_auto_upgrade_backs_up_then_upgrades_only_bound_old_ledgers(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "old.db"
+    settings = Settings(database_url=f"sqlite+aiosqlite:///{db.as_posix()}", chain_name="test", chain_id=97)
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    backups = tmp_path / "backups"
+
+    async def auto_upgrade():
+        await cli._run(cli.build_parser().parse_args(["auto-upgrade", "--dir", str(backups)]))
+
+    await auto_upgrade()  # 還沒有帳本：什麼都不做，交給服務建立
+    assert not db.exists() and "尚無帳本" in capsys.readouterr().out
+
+    v1 = set(Base.metadata.tables) - {"referral_codes", "referrals", "referral_commissions",
+                                      "referral_terms", "referral_months"}
+    engine = make_engine(settings.database_url)
+    sm = make_sessionmaker(engine)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=[Base.metadata.tables[t] for t in v1])
+        async with sm.begin() as s:  # 空站（沒有使用者）也要能升級
+            s.add(DatabaseIdentity(id=1, chain="test", chain_id=97, schema_version=1, recovery_key="k"))
+
+        monkeypatch.setattr(cli, "get_settings", lambda: settings.model_copy(update={"chain_id": 56}))
+        with pytest.raises(SystemExit, match="升級失敗"):
+            await auto_upgrade()  # 鏈不符：已備份但不升級
+        monkeypatch.setattr(cli, "get_settings", lambda: settings)
+        async with sm() as s:
+            assert (await s.get(DatabaseIdentity, 1)).schema_version == 1
+
+        await auto_upgrade()
+        assert "已升級到版本 3" in capsys.readouterr().out
+        async with sm() as s:
+            assert (await s.get(DatabaseIdentity, 1)).schema_version == 3
+        async with engine.begin() as conn:
+            assert len(await conn.run_sync(lambda c: inspect(c).get_table_names())) == 21
+        assert len(list(backups.glob("relay-*.db"))) == 2  # 每次升級前各備份一次
+
+        await auto_upgrade()  # 已是最新：不再備份
+        assert "已是最新" in capsys.readouterr().out
+        assert len(list(backups.glob("relay-*.db"))) == 2
+    finally:
+        await engine.dispose()
+
+    legacy = tmp_path / "legacy.db"
+    unbound = settings.model_copy(update={"database_url": f"sqlite+aiosqlite:///{legacy.as_posix()}"})
+    monkeypatch.setattr(cli, "get_settings", lambda: unbound)
+    engine = make_engine(unbound.database_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=[Base.metadata.tables["users"]])
+        with pytest.raises(SystemExit, match="尚未綁定環境"):
+            await auto_upgrade()
+        async with engine.begin() as conn:
+            assert await conn.run_sync(lambda c: inspect(c).get_table_names()) == ["users"]
     finally:
         await engine.dispose()

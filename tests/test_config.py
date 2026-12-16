@@ -30,12 +30,12 @@ def test_example_config_loads():
 
 
 def test_values_are_mapped_and_blank_means_default(tmp_path):
-    settings = load_settings(write(tmp_path, "[site]\ninvite_code = abc\n" + VALID + (
+    settings = load_settings(write(tmp_path, "[site]\ninvite_code = friends-only-1\n" + VALID + (
         "[chain]\nrpc_url = https://rpc.example\nreceive_address = 0x" + "ab" * 20 + "\nstart_block =\n"
         "[token:usdt]\ncontract = 0x" + "01" * 20 + "\n"
         "[deposit]\nmax_pending = 5\n"
     )))
-    assert settings.invite_code == "abc"
+    assert settings.invite_code == "friends-only-1"
     assert settings.models["m"].upstream_model == "m"  # 沒填 → 跟區段名稱一樣
     assert settings.models["m"].max_output_tokens == 4096  # 沒填 → 預設值
     assert settings.chain_start_block is None  # 留空 → 預設值
@@ -54,7 +54,8 @@ def test_cached_input_price_is_read(tmp_path):
 
 def test_utf8_bom_is_accepted(tmp_path):
     """Windows 記事本存 UTF-8 時，可能在檔案開頭加 BOM。"""
-    assert load_settings(write(tmp_path, "[site]\ninvite_code = abc\n" + VALID, "utf-8-sig")).invite_code == "abc"
+    assert load_settings(write(tmp_path, "[site]\ninvite_code = friends-only-1\n" + VALID,
+                               "utf-8-sig")).invite_code == "friends-only-1"
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -86,10 +87,12 @@ def test_utf8_bom_is_accepted(tmp_path):
     # 其他型別
     ("[site]\nmax_keys_per_user = many\n" + VALID, "[site] max_keys_per_user：必須是整數"),
     (VALID + "[token:USDT]\ncontract = 0x123\n", "[token:USDT] contract：合約地址格式錯誤"),
+    # 邀請碼太短：失敗次數按 IP 計數，換 IP 就能繼續猜
+    ("[site]\ninvite_code = short-code\n" + VALID, "[site] invite_code：至少 12"),
 ], ids=["typo-key", "typo-section", "default-section", "duplicate-key", "unknown-upstream", "bad-port",
         "bad-scheme", "zero-output", "negative-output", "negative-image", "bad-field-choice", "negative-price",
         "too-precise-price", "infinite-price", "text-price", "missing-price", "cached-above-input",
-        "negative-cached", "text-int", "bad-contract"])
+        "negative-cached", "text-int", "bad-contract", "short-invite"])
 def test_mistakes_are_reported_with_location(tmp_path, text, expected):
     with pytest.raises(ConfigError) as exc:
         load_settings(write(tmp_path, text))

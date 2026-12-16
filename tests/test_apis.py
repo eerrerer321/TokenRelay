@@ -490,3 +490,46 @@ async def test_speech_refunds_on_upstream_error(h):
     r = await post(h, "/v1/audio/speech", key, {"model": "tts", "input": "hi", "voice": "alloy"})
     assert r.status_code == 502
     assert await h.balance() == CREDIT
+
+
+async def test_chat_only_model_rejects_tools_before_hold_on_every_api(h):
+    """純聊天的模型（上游不支援工具）：帶 tools 在預扣前就拒絕，不送上游、不扣錢；不帶 tools 照常可用。"""
+    key = await setup_user(h, tools=False)
+    cases = [
+        ("/v1/chat/completions", {"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}],
+                                  "tools": [{"type": "function", "function": {"name": "f"}}]}),
+        ("/v1/responses", {"model": "gpt-test", "input": "hi",
+                           "tools": [{"type": "function", "name": "f", "parameters": {}}]}),
+        ("/v1/messages", claude_body(tools=[{"name": "f", "input_schema": {"type": "object"}}])),
+    ]
+    for path, body in cases:
+        headers = {"anthropic-version": "2023-06-01"} if path == "/v1/messages" else None
+        r = await post(h, path, key, body, headers)
+        assert r.status_code == 400, (path, r.text)
+        assert "純聊天" in r.text  # Anthropic 格式的錯誤沒有 code 欄位，只比對訊息
+    assert not h.upstream.requests and await h.balance() == CREDIT
+    async with h.sm() as s:
+        assert (await s.execute(select(UsageLog))).first() is None
+    r = await post(h, "/v1/chat/completions", key, {"model": "gpt-test",
+                                                   "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200
+
+
+async def test_client_identity_fields_never_reach_upstream(h):
+    """user（OpenAI 格式）與 metadata.user_id（Anthropic 格式）是下游的識別碼：照常接受，但不轉給上游。"""
+    key = await setup_user(h)
+    await h.add_model("emb", kind="embedding", output_price=None)
+    cases = [
+        ("/v1/chat/completions", {"model": "gpt-test", "user": "alice@example.com",
+                                  "messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"model": "gpt-test", "input": "hi", "user": "alice@example.com"}),
+        ("/v1/embeddings", {"model": "emb", "input": "hi", "user": "alice@example.com"}),
+        ("/v1/messages", claude_body(metadata={"user_id": "alice@example.com"})),
+    ]
+    for path, body in cases:
+        headers = {"anthropic-version": "2023-06-01"} if path == "/v1/messages" else None
+        r = await post(h, path, key, body, headers)
+        assert r.status_code == 200, (path, r.text)
+        sent = h.upstream.requests[-1]
+        assert "user" not in sent["body"] and "metadata" not in sent["body"], path
+        assert b"alice@example.com" not in sent["raw"], path

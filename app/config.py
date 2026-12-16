@@ -8,6 +8,7 @@
 import configparser
 import json
 import re
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -20,6 +21,8 @@ from app.billing import usd_to_micro
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 CONFIG_PATH = Path("config.ini")
+# 邀請碼太短，拿到網址的人可以換 IP 慢慢猜（登入／註冊失敗次數是按 IP 計數）
+MIN_INVITE_CODE_LENGTH = 12
 # 已知區塊鏈名稱對應的 EIP-155 chain_id（測試套件使用 bsc-test = 97）
 KNOWN_CHAIN_IDS: dict[str, int] = {
     "bsc-testnet": 97,
@@ -151,6 +154,9 @@ class ModelConfig(BaseModel):
     max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     # 一張圖片在這個模型「最多」算幾個輸入 token；0 = 不接受圖片。各家算法差很多，要查上游文件填
     image_tokens: int = Field(default=0, ge=0)
+    # false = 純聊天：上游不支援工具呼叫（例如本機 OpenCode 轉接層）。帶 tools 的請求在扣款前就擋下，
+    # 客戶端模型清單也會標示，工具設定頁（Codex、Claude Code）不列出
+    tools: bool = True
 
     @field_validator("cached_input_price_micro")
     @classmethod
@@ -186,6 +192,12 @@ class Settings(BaseModel):
     login_lock_minutes: int = Field(default=15, gt=0)
     # 每天（台灣時間 00:00 起算）上游總花費上限，超過就暫停接新請求；None = 不限制
     daily_upstream_limit_micro: int | None = None
+
+    # ---- 邀請回饋：邀請人的朋友每筆消費，按「站方毛利」分一部分給邀請人 ----
+    # 比例用 basis point 存（1000 = 10%）；0 = 不發回饋
+    referral_rate_bp: int = Field(default=1000, ge=0, le=10_000)
+    # 每位邀請人「台灣時間每個月」最多拿多少；None = 不設上限
+    referral_monthly_cap_micro: int | None = Field(default=20_000_000, gt=0, le=2**63 - 1)
 
     # ---- 寄信（忘記密碼）；smtp_host 留空 = 不寄信，忘記密碼只能找站長 ----
     smtp_host: str = ""
@@ -233,6 +245,42 @@ class Settings(BaseModel):
             value = usd_to_micro(value)
         if value is not None and value <= 0:
             raise ValueError("必須大於 0（不想限制就留空）")
+        return value
+
+    @field_validator("referral_rate_bp", mode="before")
+    @classmethod
+    def _parse_referral_rate(cls, value):
+        if isinstance(value, str):
+            text = value.strip().removesuffix("%").strip()
+            if not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?", text):
+                raise ValueError("請填入 0 到 100 的百分比，最多 2 位小數")
+            percent = Decimal(text)
+            if percent > 100:
+                raise ValueError("必須介於 0 到 100（單位是百分比）")
+            return int(percent * 100)
+        return value
+
+    @field_validator("referral_monthly_cap_micro", mode="before")
+    @classmethod
+    def _parse_referral_cap(cls, value):
+        if isinstance(value, str):
+            if not re.fullmatch(r"[0-9]{1,13}(?:\.[0-9]{1,6})?", value):
+                raise ValueError("請填入正數美元金額，最多 6 位小數")
+            value = usd_to_micro(value)
+        if value is not None and value <= 0:
+            raise ValueError("必須大於 0（不想發回饋請把 rate_percent 設成 0）")
+        return value
+
+    @field_validator("invite_code")
+    @classmethod
+    def _check_invite_code(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) > 128:
+            raise ValueError("不可超過 128 個字元")
+        # 留空 = 關閉註冊，可以；但設了就要夠長——失敗次數只按 IP 計數，換 IP 就能繼續猜
+        if value and len(value) < MIN_INVITE_CODE_LENGTH:
+            raise ValueError(f"至少 {MIN_INVITE_CODE_LENGTH} 個字元（留空 = 關閉註冊）："
+                             "太短會被人換 IP 慢慢猜出來，建議用密碼管理器產生")
         return value
 
     @field_validator("smtp_host", "smtp_username", "smtp_password", "smtp_from")
@@ -320,6 +368,10 @@ _SECTION_FIELDS = {
         "login_lock_minutes": "login_lock_minutes",
         "daily_upstream_limit_usd": "daily_upstream_limit_micro",
     },
+    "referral": {
+        "rate_percent": "referral_rate_bp",
+        "monthly_cap_usd": "referral_monthly_cap_micro",
+    },
     "smtp": {
         "host": "smtp_host",
         "port": "smtp_port",
@@ -364,7 +416,7 @@ _UPSTREAM_KEYS = {"base_url", "api_key", "responses", "anthropic_base_url", "ant
 _PRICE_KEYS = ("input_price", "output_price", "cached_input_price", "image_price",
                "cost_input_price", "cost_output_price", "cost_cached_input_price", "cost_image_price")
 _MODEL_KEYS = {"upstream", "upstream_model", *_PRICE_KEYS, "max_output_tokens", "max_tokens_field", "image_tokens",
-               "enabled", "kind"}
+               "enabled", "kind", "tools"}
 _MODEL_KEY_NAMES = {f"{key}_micro": key for key in _PRICE_KEYS}
 
 

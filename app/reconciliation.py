@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.accounts import iso_utc
-from app.billing import change_balance, format_usd
+from app.billing import accrue_referral, change_balance, format_usd
 from app.db import Base, utcnow
 from app.models import Ledger, UsageLog, User
 from app.settlement import REVIEW_STATUSES, UsageOverage, get_usage_references
@@ -395,6 +395,11 @@ async def resolve_usage(
             .order_by(Ledger.id.desc())
             .limit(1)
         )).scalar_one()
+
+    # 待核時尚未發放。只按結案後的淨實收減去原上游成本計算，不必向邀請人追扣。
+    await accrue_referral(session, usage_id, invitee_id=usage.user_id, cost=net_cost_micro,
+                          upstream_cost=usage.upstream_cost_micro,
+                          upstream_allowance=usage.upstream_allowance_micro)
 
     await session.execute(
         update(UsageLog)

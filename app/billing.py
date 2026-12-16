@@ -7,8 +7,19 @@ from decimal import Decimal, InvalidOperation
 from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db import taiwan_day_start, utcnow
-from app.models import ApiKey, Ledger, UsageLog, User
+from app.db import taiwan_day_start, taiwan_month_start, utcnow
+from app.models import (
+    ApiKey,
+    Ledger,
+    Referral,
+    ReferralCode,
+    ReferralCommission,
+    ReferralMonth,
+    ReferralTerms,
+    UsageLog,
+    User,
+)
+from app.referrals import monthly_earned_micro
 from app.settlement import (
     DailyBudgetReserve,
     UsageOverage,
@@ -65,14 +76,24 @@ def format_usd(micro: int) -> str:
 def usd_to_micro(text: str) -> int:
     """「1.23」這種美元字串 → micro 整數。最多 6 位小數（比 micro 更小的單位無法表示）。"""
     try:
-        value = Decimal(text) * MICRO
+        amount = Decimal(text)
     except InvalidOperation:
         raise ValueError(f"不是數字：{text}") from None
-    if not value.is_finite():
+    if not amount.is_finite():
         raise ValueError(f"不是數字：{text}")
-    if value != value.to_integral_value():
+    if not amount:
+        return 0
+    # 先檢查量級，避免異常指數在乘法溢位或把極小的對帳金額變成全退。
+    if amount.adjusted() > 12:
+        raise ValueError("金額超過儲存上限")
+    if amount.adjusted() < -6:
         raise ValueError("最多 6 位小數")
-    return int(value)
+    micro = int(amount * MICRO)
+    if not -(2**63) <= micro < 2**63:
+        raise ValueError("金額超過儲存上限")
+    if Decimal(micro) / MICRO != amount:
+        raise ValueError("最多 6 位小數")
+    return micro
 
 
 async def change_balance(
@@ -135,9 +156,73 @@ async def upstream_spend_today(session: AsyncSession) -> int:
     return int((await session.execute(stmt)).scalar_one())
 
 
+async def accrue_referral(
+    session: AsyncSession, usage_id: int, *, invitee_id: int, cost: int, upstream_cost: int | None,
+    upstream_allowance: int | None = None,
+) -> int:
+    """呼叫端已鎖住用量。正常結算或待核結案擇一，依最終實收及預扣時的條件發放。
+
+    opencode Go 方案額度內上游回報 cost=0，但額度是月費買的：用掉的額度（allowance）也算成本，
+    否則毛利會被算成整筆實收。
+    """
+    if upstream_cost is None or upstream_cost < 0 or (upstream_allowance or 0) < 0:
+        return 0
+    upstream_cost += upstream_allowance or 0
+    if cost <= upstream_cost:
+        return 0
+    terms = await session.get(ReferralTerms, usage_id)
+    if terms is None or not 0 < terms.rate_bp <= 10_000:
+        return 0
+    inviter_id = await session.scalar(select(Referral.inviter_id).where(Referral.invitee_id == invitee_id))
+    if inviter_id is None or inviter_id == invitee_id:
+        return 0
+    # 鎖住邀請人：同一位邀請人的多筆結算會排隊，每月上限才不會同時通過檢查
+    if (await session.execute(
+        select(User.id).where(User.id == inviter_id).with_for_update()
+    )).scalar_one_or_none() is None:
+        return 0
+    # 站長停用邀請碼 = 停權：新註冊和回饋一起停，連已在進行中的請求也不發。
+    # 放在鎖之後讀，後台停用時也先鎖同一列，停用一完成就不會再有回饋漏發出去。
+    if not await session.scalar(select(ReferralCode.is_active).where(ReferralCode.user_id == inviter_id)):
+        return 0
+    now = utcnow()
+    start = taiwan_month_start(now)
+    month = await session.get(ReferralMonth, (inviter_id, start))
+    if month is None:
+        # 從舊版升級的當月可能已有支出，只在首次入帳時加總一次。
+        paid = await monthly_earned_micro(session, inviter_id, start)
+        month = ReferralMonth(inviter_id=inviter_id, month_start=start, paid_micro=paid, remainder=0)
+        session.add(month)
+    profit = cost - upstream_cost
+    amount, remainder = divmod(profit * terms.rate_bp + month.remainder, 10_000)
+    if terms.monthly_cap_micro is not None:
+        remaining = terms.monthly_cap_micro - month.paid_micro
+        if remaining <= 0:
+            return 0
+        if amount >= remaining:
+            amount, remainder = remaining, 0
+    month.remainder = remainder
+    if not amount:
+        return 0
+    month.paid_micro += amount
+    session.add(ReferralCommission(usage_id=usage_id, inviter_id=inviter_id, invitee_id=invitee_id,
+                                   base_micro=profit, rate_bp=terms.rate_bp, amount_micro=amount, created_at=now))
+    if not await change_balance(session, inviter_id, amount, "referral", f"usage:{usage_id}"):
+        raise RuntimeError("找不到邀請人，無法發放邀請回饋")
+    return amount
+
+
+async def save_referral_terms(
+    session: AsyncSession, usage_id: int, user_id: int, rate_bp: int, monthly_cap_micro: int | None,
+) -> None:
+    if rate_bp and await session.scalar(select(Referral.id).where(Referral.invitee_id == user_id)):
+        session.add(ReferralTerms(usage_id=usage_id, rate_bp=rate_bp, monthly_cap_micro=monthly_cap_micro))
+
+
 async def place_hold(
     sm: async_sessionmaker, *, user_id: int, api_key_id: int, model: str, stream: bool, hold: int,
     upstream: str = "", daily_limit: int | None = None, budget_reserve: int | None = None,
+    referral_rate_bp: int = 0, referral_monthly_cap_micro: int | None = None,
 ) -> int:
     """建立 pending 的用量紀錄並預扣，回傳用量紀錄 id。失敗時整個交易撤銷，什麼都沒寫入。
 
@@ -188,6 +273,7 @@ async def place_hold(
             session.add(DailyBudgetReserve(usage_id=usage.id, reserve_micro=effective_reserve))
         if not await change_balance(session, user_id, -hold, "hold", f"usage:{usage.id}", require_sufficient=True):
             raise HoldRejected("insufficient_balance")
+        await save_referral_terms(session, usage.id, user_id, referral_rate_bp, referral_monthly_cap_micro)
         return usage.id
 
 
@@ -205,6 +291,8 @@ async def settle(
     upstream_cost_estimated: bool | None = None,
     upstream_allowance: int | None = None,
     request_id: str | None = None,
+    referral_rate_bp: int = 0,
+    referral_monthly_cap_micro: int | None = None,
 ) -> bool:
     """結算一筆預扣：最多扣到 hold（絕不透支，超出預扣時狀態改記為 over_hold），退回 hold - effective_cost。
 
@@ -251,6 +339,15 @@ async def settle(
             await change_balance(session, user_id, refund, "settle", f"usage:{usage_id}")
         if request_id:
             await save_usage_reference(session, usage_id, request_id)
+        # 僅舊版復原檔帶有比例；新版一律從預扣交易讀取，避免套用重啟後的新比例。
+        if referral_rate_bp and await session.get(ReferralTerms, usage_id) is None:
+            await save_referral_terms(session, usage_id, user_id, referral_rate_bp, referral_monthly_cap_micro)
+            await session.flush()
+        if effective_status == "ok":
+            await accrue_referral(
+                session, usage_id, invitee_id=user_id, cost=effective_cost, upstream_cost=upstream_cost,
+                upstream_allowance=upstream_allowance,
+            )
     return True
 
 
@@ -274,6 +371,8 @@ async def settle_abandoned_holds(sm: async_sessionmaker) -> int:
             "upstream_cost": intent.upstream_cost,
             "upstream_cost_estimated": intent.upstream_cost_estimated,
             "upstream_allowance": intent.upstream_allowance,
+            "referral_rate_bp": intent.referral_rate_bp or 0,
+            "referral_monthly_cap_micro": intent.referral_monthly_cap_micro,
         }
         if intent.request_id is not None:
             kwargs["request_id"] = intent.request_id

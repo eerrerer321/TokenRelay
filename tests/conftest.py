@@ -72,13 +72,14 @@ class Harness:
                         output_price: int | None = 2_000_000, max_output_tokens: int = 100,
                         max_tokens_field: str = "max_tokens", image_tokens: int = 0,
                         cached_input_price: int | None = None, kind: str = "chat", image_price: int | None = None,
-                        upstream: str = "fake") -> None:
+                        upstream: str = "fake", tools: bool = True) -> None:
         """等同在 config.ini 加一個 [model:名稱] 區段（上游預設是假上游 fake）。"""
         self.app.state.settings.models[name] = ModelConfig(
             name=name, upstream=upstream, upstream_model=f"up-{name}", kind=kind,
             input_price_micro=input_price, output_price_micro=output_price, image_price_micro=image_price,
             cached_input_price_micro=cached_input_price,
             max_output_tokens=max_output_tokens, max_tokens_field=max_tokens_field, image_tokens=image_tokens,
+            tools=tools,
         )
 
     async def assert_invariants(self) -> None:
@@ -149,5 +150,6 @@ async def _reset_postgres(app: FastAPI) -> None:
         await s.execute(text(
             "TRUNCATE users, web_sessions, password_resets, api_keys, usage_logs, ledger, "
             "deposit_orders, chain_transfers, chain_cursors, manual_adjustments, usage_resolutions, "
-            "deposit_order_targets, usage_references, usage_overages, daily_budget_reserves RESTART IDENTITY"
+            "deposit_order_targets, usage_references, usage_overages, daily_budget_reserves, "
+            "referral_codes, referrals, referral_commissions, referral_terms, referral_months RESTART IDENTITY"
         ))

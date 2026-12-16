@@ -162,6 +162,8 @@ const LEDGER_KIND = {
   deposit: "儲值",
   deposit_manual: "人工入帳",
   adjust: "站長調整",
+  referral: "邀請回饋",
+  referral_reverse: "追回邀請回饋",
 };
 
 function statusBadge(map, status) {
@@ -291,7 +293,7 @@ const MODEL_KINDS = { chat: "對話", embedding: "embeddings", image: "產生圖
 async function loadModels() {
   const rows = await api("/api/models");
   const tbody = $("model-list");
-  if (!rows.length) return emptyRow(tbody, 7, "站長還沒開放任何模型");
+  if (!rows.length) return emptyRow(tbody, 8, "站長還沒開放任何模型");
   const price = (v) => el("td", { class: "text-end font-monospace" }, v ?? "—");
   tbody.replaceChildren(...rows.map((m) => {
     const chat = m.kind === "chat";
@@ -304,6 +306,7 @@ async function loadModels() {
       price(m.output_price_usd),
       el("td", { class: "text-end" }, chat ? m.max_output_tokens.toLocaleString() : "—"),
       el("td", {}, !chat ? "—" : m.accepts_images ? badge("可以", "success") : badge("不接受", "secondary")),
+      el("td", {}, !chat ? "—" : m.tools ? badge("可以", "success") : badge("純聊天", "warning")),
     );
   }));
 }
@@ -361,7 +364,8 @@ function renderSetup() {
 }
 
 async function loadSetup() {
-  setupModels = (await api("/api/models")).filter((m) => m.kind === "chat");
+  // Codex、Claude Code 一定會用工具，純聊天的模型不列出
+  setupModels = (await api("/api/models")).filter((m) => m.kind === "chat" && m.tools);
   const select = $("setup-model");
   const previous = select.value;
   select.replaceChildren(...setupModels.map((m) => el("option", { value: m.name }, m.name)));
@@ -402,6 +406,46 @@ async function loadLedger() {
     el("td", { class: "text-end font-monospace " + (e.amount_usd.startsWith("-") ? "text-danger" : "text-success") },
       e.amount_usd),
     el("td", { class: "small text-body-secondary" }, e.ref ?? ""),
+  )));
+}
+
+// ---------------------------------------------------------------- 邀請回饋
+
+async function loadReferral() {
+  const token = getToken();
+  $("ref-details").classList.add("d-none");
+  $("ref-status").classList.remove("d-none");
+  $("ref-status").textContent = "正在取得邀請碼…";
+  $("ref-code").value = "";
+  let data;
+  try {
+    data = await api("/api/referral");
+  } catch (err) {
+    if (getToken() === token) $("ref-status").textContent = "無法取得邀請資料，請重新整理。";
+    throw err;
+  }
+  if (getToken() !== token) return;
+  const messages = [];
+  if (!data.code_active) messages.push("此邀請碼已停用，新註冊與回饋都已暫停，請聯絡站長。");
+  else if (!data.registration_open) messages.push("目前暫停新帳號註冊。");
+  if (data.rate_percent === "0") messages.push("新請求暫停發放回饋。");
+  $("ref-status").textContent = messages.join(" ");
+  $("ref-status").classList.toggle("d-none", !messages.length);
+  $("ref-details").classList.remove("d-none");
+  $("ref-copy").disabled = !data.registration_open || !data.code_active;
+  $("ref-code").value = data.code;
+  $("ref-rate").textContent = data.rate_percent;
+  $("ref-invited").textContent = data.invited;
+  $("ref-earned").textContent = "$" + data.earned_usd;
+  $("ref-month").textContent = "$" + data.this_month_usd;
+  $("ref-cap").textContent = data.monthly_cap_usd ? `／上限 $${data.monthly_cap_usd}` : "";
+  const tbody = $("referral-list");
+  if (!data.commissions.length) return emptyRow(tbody, 3, "尚無回饋入帳");
+  tbody.replaceChildren(...data.commissions.map((c) => el("tr", {},
+    el("td", {}, fmtTime(c.created_at)),
+    el("td", { class: "text-end" }, c.rate_percent + "%"),
+    el("td", { class: "text-end font-monospace " + (c.amount_usd.startsWith("-") ? "text-danger" : "text-success") },
+      c.amount_usd),
   )));
 }
 
@@ -577,6 +621,7 @@ const LOADERS = {
   models: loadModels,
   usage: loadUsage,
   ledger: loadLedger,
+  referral: loadReferral,
 };
 
 function currentView() {
@@ -629,6 +674,8 @@ function route() {
   }
   if (!getToken()) {
     $("navbar").classList.add("d-none");
+    $("ref-code").value = "";
+    $("ref-details").classList.add("d-none");
     currentOrder = null;
     depositOptions = null;
     clearInterval(pollTimer);

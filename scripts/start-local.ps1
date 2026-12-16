@@ -102,6 +102,13 @@ $venvPython = Join-Path $root ".venv\Scripts\python.exe"
 $python = if (Test-Path $venvPython) { $venvPython } else { (Get-Command python).Source }
 $env:PYTHONIOENCODING = "utf-8"
 
+# 帳本版本比程式舊就先備份再升級（已是最新則略過）；失敗就不開站
+& $python -m app.cli auto-upgrade
+if ($LASTEXITCODE -ne 0) {
+    [Console]::Error.WriteLine("錯誤：帳本版本檢查／升級失敗，已中止啟動，請看上方訊息。")
+    exit 1
+}
+
 Write-Host ""
 Write-Host "================ 內測模式（僅限本機，不對外開放） ================" -ForegroundColor Cyan
 Write-Host "  客戶端入口（模擬對外，/admin 會回 404）：http://127.0.0.1:$ClientPort" -ForegroundColor Green

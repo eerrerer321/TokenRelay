@@ -27,6 +27,7 @@
         <li class="nav-item"><a class="nav-link" href="#models">模型與價格</a></li>
         <li class="nav-item"><a class="nav-link" href="#usage">用量紀錄</a></li>
         <li class="nav-item"><a class="nav-link" href="#ledger">帳本</a></li>
+        <li class="nav-item"><a class="nav-link" href="#referral">邀請回饋</a></li>
       </ul>
       <div class="d-flex align-items-center gap-3">
         <span class="small text-body-secondary" id="nav-email"></span>
@@ -90,6 +91,7 @@
               <div class="mb-3">
                 <label class="form-label" for="reg-invite">邀請碼</label>
                 <input class="form-control" id="reg-invite" name="invite_code" required maxlength="128">
+                <div class="form-text">可填站長或朋友的邀請碼。使用朋友的碼註冊後，朋友可獲得站方毛利的一部分，你的費用不變。註冊後不能更換。</div>
               </div>
               <button class="btn btn-primary w-100" type="submit">註冊</button>
             </form>
@@ -356,7 +358,7 @@
     <h1 class="h4 mb-3">模型與價格</h1>
     <div class="table-responsive">
       <table class="table table-sm align-middle">
-        <thead><tr><th>模型名稱</th><th>類型</th><th class="text-end">輸入（美元 / 100 萬 tokens）</th><th class="text-end">快取命中的輸入</th><th class="text-end">輸出（美元 / 100 萬 tokens）</th><th class="text-end">單次輸出上限</th><th>圖片</th></tr></thead>
+        <thead><tr><th>模型名稱</th><th>類型</th><th class="text-end">輸入（美元 / 100 萬 tokens）</th><th class="text-end">快取命中的輸入</th><th class="text-end">輸出（美元 / 100 萬 tokens）</th><th class="text-end">單次輸出上限</th><th>圖片</th><th>工具呼叫</th></tr></thead>
         <tbody id="model-list"></tbody>
       </table>
     </div>
@@ -370,6 +372,10 @@
     <p class="small text-body-secondary">
       「產生圖片」按張數收費（/v1/images/generations）；「文字轉語音」按輸入的字元數收費（/v1/audio/speech）；
       「embeddings」只收輸入（/v1/embeddings）。
+    </p>
+    <p class="small text-body-secondary">
+      「工具呼叫」標示「純聊天」的模型只能一問一答，不能讓 Codex、Claude Code、Cline 這類 agent 讀檔、執行指令；
+      請求帶工具（tools）會直接被拒絕，不收費。要當 agent 用請選「可以」的模型。
     </p>
   </section>
 
@@ -392,6 +398,49 @@
         <thead><tr><th>時間</th><th>類型</th><th class="text-end">金額（美元）</th><th>參考</th></tr></thead>
         <tbody id="ledger-list"></tbody>
       </table>
+    </div>
+  </section>
+
+  <!-- ============================================================ 邀請回饋 -->
+  <section data-view="referral" class="d-none">
+    <h1 class="h4 mb-3">邀請回饋</h1>
+    <div id="ref-status" class="alert alert-info" role="status">正在取得邀請碼…</div>
+    <div id="ref-details" class="d-none">
+    <div class="row g-3 mb-3">
+      <div class="col-12 col-lg-6">
+        <div class="card h-100"><div class="card-body">
+          <label class="small text-body-secondary mb-1" for="ref-code">我的邀請碼</label>
+          <div class="input-group">
+            <input class="form-control font-monospace" id="ref-code" readonly>
+            <button class="btn btn-outline-primary" id="ref-copy" type="button" data-copy-from="ref-code">複製</button>
+          </div>
+          <div class="form-text">朋友註冊時填入這組碼，之後使用模型，你可獲得該筆站方毛利的 <strong id="ref-rate">-</strong>%。只計算你直接邀請的朋友。</div>
+        </div></div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="card h-100"><div class="card-body">
+          <div class="small text-body-secondary">已邀請</div><div class="fs-4" id="ref-invited">-</div>
+          <div class="small text-body-secondary">個帳號</div>
+        </div></div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="card h-100"><div class="card-body">
+          <div class="small text-body-secondary">累積回饋（美元）</div><div class="fs-4" id="ref-earned">-</div>
+          <div class="small text-body-secondary">本月 <span id="ref-month">-</span><span id="ref-cap"></span></div>
+        </div></div>
+      </div>
+    </div>
+    <h2 class="h6">回饋明細（最近 100 筆）</h2>
+    <div class="table-responsive">
+      <table class="table table-sm align-middle">
+        <thead><tr><th>入帳時間</th><th class="text-end">當時比例</th><th class="text-end">回饋（美元）</th></tr></thead>
+        <tbody id="referral-list"></tbody>
+      </table>
+    </div>
+    <div class="small text-body-secondary">
+      毛利是實際扣款減去上游成本（回報值或進價估算）。成本不明、毛利不為正或儲值不發回饋。待核請求結案後按退款後的實收計算。
+      回饋直接加進站內餘額，可用來呼叫模型。每月上限和未滿 0.000001 美元的尾數於台灣時間每月 1 日歸零。
+    </div>
     </div>
   </section>
 </main>

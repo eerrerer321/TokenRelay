@@ -20,13 +20,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, func, select
 
-from app import config_edit
-from app.accounts import RESET_TTL, create_password_reset, iso_utc, reset_link
+from app import config_edit, referrals
+from app.accounts import RESET_TTL, create_password_reset, iso_utc, referral_settings, reset_link
 from app.billing import format_usd, usd_to_micro
 from app.chain import RpcError
 from app.config import _MODEL_KEYS, ConfigError, Settings
-from app.db import taiwan_day_start, utcnow
-from app.models import UsageLog, User
+from app.db import taiwan_day_start, taiwan_month_start, utcnow
+from app.models import Referral, ReferralCommission, UsageLog, User
 from app.reconciliation import (
     DEFAULT_LONG_PENDING_MINUTES,
     REVIEW_STATUSES,
@@ -158,7 +158,7 @@ def _model_out(m) -> dict:
             "cost_output_price": _price(m.cost_output_price_micro),
             "cost_cached_input_price": _price(m.cost_cached_input_price_micro),
             "max_output_tokens": m.max_output_tokens, "max_tokens_field": m.max_tokens_field,
-            "image_tokens": m.image_tokens}
+            "image_tokens": m.image_tokens, "tools": "true" if m.tools else "false"}
 
 
 @router.get("/api/models")
@@ -180,8 +180,8 @@ def _check_keys(values: dict[str, str]) -> None:
         raise HTTPException(400, f"不認得的名稱：{', '.join(sorted(unknown))}")
 
 
-async def _edit_config(request: Request, edit) -> None:
-    """在鎖裡讀檔 → 修改 → 檢查 → 寫回 → 套用新的模型與上游設定。"""
+async def _edit_config(request: Request, edit, *, apply: tuple[str, ...] = ("models", "upstreams")) -> None:
+    """在鎖裡讀檔 → 修改 → 檢查 → 寫回 → 套用新的設定。apply = 這次改動要即時生效的欄位。"""
     state = request.app.state
     if state.config_path is None:
         raise HTTPException(409, "這個伺服器不是從 config.ini 啟動的，無法從後台修改")
@@ -191,9 +191,9 @@ async def _edit_config(request: Request, edit) -> None:
             new = config_edit.write_config(state.config_path, text)
         except ConfigError as exc:
             raise HTTPException(400, str(exc)) from None
-        # 只即時套用模型與上游。收款地址、資料庫這類設定被手動改過的話，要重啟才生效：
+        # 只即時套用這次改的欄位。收款地址、資料庫這類設定被手動改過的話，要重啟才生效：
         # 掃鏈程式還拿著舊設定，半套用會造成「網頁顯示新地址、卻在掃舊地址」
-        state.settings = state.settings.model_copy(update={"models": new.models, "upstreams": new.upstreams})
+        state.settings = state.settings.model_copy(update={field: getattr(new, field) for field in apply})
 
 
 @router.put("/api/models/{name:path}")
@@ -292,16 +292,19 @@ async def revenue_rows(session, since: datetime) -> list[dict]:
         select(UsageLog.upstream, UsageLog.model, func.count(), _sum(UsageLog.cost_micro),
                _sum(UsageLog.upstream_cost_micro), _sum(UsageLog.upstream_allowance_micro),
                _sum(case((UsageLog.upstream_cost_estimated.is_(True), 1), else_=0)),
-               _sum(case((unknown, 1), else_=0)), _sum(case((unknown, UsageLog.cost_micro), else_=0)))
+               _sum(case((unknown, 1), else_=0)), _sum(case((unknown, UsageLog.cost_micro), else_=0)),
+               _sum(ReferralCommission.amount_micro - ReferralCommission.reversed_micro))
         .outerjoin(UsageResolution, UsageResolution.usage_id == UsageLog.id)
+        .outerjoin(ReferralCommission, ReferralCommission.usage_id == UsageLog.id)
         .where(UsageLog.created_at >= since, UsageLog.status != "pending",
                UsageLog.status.not_in(REVIEW_STATUSES) | UsageResolution.usage_id.is_not(None))
         .group_by(UsageLog.upstream, UsageLog.model)
         .order_by(UsageLog.upstream, UsageLog.model)
     )).all()
     return [{"upstream": upstream, "model": model, "requests": requests, "revenue": revenue, "upstream_cost": spend,
-             "allowance": allowance, "estimated": estimated, "unknown": unknown_count, "unknown_revenue": unknown_rev}
-            for upstream, model, requests, revenue, spend, allowance, estimated, unknown_count, unknown_rev in rows]
+             "allowance": allowance, "estimated": estimated, "unknown": unknown_count, "unknown_revenue": unknown_rev,
+             "referral": referral}
+            for upstream, model, requests, revenue, spend, allowance, estimated, unknown_count, unknown_rev, referral in rows]
 
 
 def _money(row: dict) -> dict:
@@ -321,9 +324,81 @@ async def revenue(request: Request):
         for code, label, since in revenue_periods(utcnow()):
             rows = await revenue_rows(session, since)
             total = {key: sum(row[key] for row in rows) for key in keys}
+            # 按同一批用量計算淨額，避免跨日結案把成本扣在錯誤日期。
+            referral = sum(row.pop("referral") for row in rows)
+            total["referral"] = format_usd(referral)
+            net_profit = total["revenue"] - total["unknown_revenue"] - total["upstream_cost"] - referral
+            total["net_profit"] = format_usd(net_profit)
             periods.append({"code": code, "label": label, "since": iso_utc(since),
                             "total": _money(total), "rows": [_money(row) for row in rows]})
     return {"periods": periods}
+
+
+# ---------------------------------------------------------------- 邀請回饋設定
+
+class SettingsValues(BaseModel):
+    # 名稱 → 值（跟 config.ini 寫法一樣的文字）。空字串 = 用預設值
+    values: dict[str, str] = Field(default_factory=dict)
+
+
+_REFERRAL_KEYS = frozenset({"rate_percent", "monthly_cap_usd"})
+
+
+async def _referral_state(request: Request) -> dict:
+    """目前的設定，加上已經發出去的回饋金額。"""
+    month_start = taiwan_month_start(utcnow())
+    async with request.app.state.sessionmaker() as session:
+        paid = await referrals.earned_micro(session)
+        month = await referrals.earned_micro(session, since=month_start)
+        invited = int((await session.execute(select(func.count()).select_from(Referral))).scalar_one())
+    return {**referral_settings(request.app.state.settings),
+            "editable": request.app.state.config_path is not None,
+            "paid_usd": format_usd(paid), "this_month_usd": format_usd(month), "invited": invited}
+
+
+@router.get("/api/referral")
+async def get_referral(request: Request):
+    return await _referral_state(request)
+
+
+@router.put("/api/referral")
+async def update_referral(body: SettingsValues, request: Request):
+    """改回饋比例與每人每月上限。比例存成 basis point（1000 = 10%），舊帳不回溯。"""
+    unknown = set(body.values) - _REFERRAL_KEYS
+    if unknown:
+        raise HTTPException(400, f"不認得的名稱：{', '.join(sorted(unknown))}")
+    if not body.values or ("rate_percent" in body.values and not body.values["rate_percent"].strip()):
+        raise HTTPException(400, "請填寫回饋比例，暫停發放請填 0")
+
+    def edit(text: str) -> str:
+        return config_edit.set_values(text, "referral", body.values, create=True)
+
+    await _edit_config(request, edit, apply=("referral_rate_bp", "referral_monthly_cap_micro"))
+    return await _referral_state(request)
+
+
+@router.get("/api/referral/inviters")
+async def list_inviters(request: Request):
+    """誰邀請了誰、各拿了多少，用來找出用小帳號刷回饋的人。"""
+    async with request.app.state.sessionmaker() as session:
+        rows = await referrals.inviters(session, taiwan_month_start(utcnow()))
+    return [{"user_id": r["user_id"], "email": r["email"], "code": r["code"], "active": r["active"],
+             "paid_usd": format_usd(r["paid_micro"]), "this_month_usd": format_usd(r["month_micro"]),
+             "invitees": [{**i, "created_at": iso_utc(i["created_at"])} for i in r["invitees"]]}
+            for r in rows]
+
+
+class InviterActiveIn(BaseModel):
+    active: bool
+
+
+@router.put("/api/referral/inviters/{user_id}")
+async def set_inviter_active(user_id: int, body: InviterActiveIn, request: Request):
+    """停用＝別人不能再用他的碼註冊，他邀請過的朋友之後的消費也不再發回饋（不追回已發的）。"""
+    async with request.app.state.sessionmaker.begin() as session:
+        if not await referrals.set_active(session, user_id, body.active):
+            raise HTTPException(404, "找不到這個使用者的邀請碼")
+    return {"user_id": user_id, "active": body.active}
 
 
 # ---------------------------------------------------------------- 使用者

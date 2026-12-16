@@ -9,8 +9,11 @@ from collections import deque
 
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
 
-# 網頁（使用者網頁與後台）的安全標頭。只加在網頁檔案上：/docs 會用到 inline script，套上去會壞掉
+# 網頁（使用者網頁與後台）的安全標頭。只加在網頁檔案上；API 回應不需要這些
 WEB_SECURITY_HEADERS = {
+    # HSTS：瀏覽器收到後，一年內只用 HTTPS 連這個網站。用 http 收到的回應瀏覽器會直接忽略，
+    # 所以本機後台（http://localhost）不受影響；SSL-strip 也沒機會把使用者導回明文
+    "Strict-Transport-Security": "max-age=31536000",
     # CSP：瀏覽器只准執行這些來源的程式。就算有人成功把 <script> 塞進頁面，也不會被執行
     "Content-Security-Policy": (
         "default-src 'none'; "

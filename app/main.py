@@ -1,6 +1,7 @@
 """程式進入點。啟動：uvicorn app.main:create_app --factory --port 8000（設定讀自 config.ini）"""
 
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager, suppress
 from functools import partial
@@ -36,6 +37,62 @@ class WebFiles(StaticFiles):
         response = await super().get_response(path, scope)
         response.headers.update(WEB_SECURITY_HEADERS)
         return response
+
+
+class BodySizeLimit:
+    """擋掉超過上限的請求內容。
+
+    登入、註冊、忘記密碼、後台這些端點是把整個 body 讀進記憶體後才交給 Pydantic 檢查欄位長度，
+    所以「欄位最長 254 字元」擋不住「body 有 500MB」。這裡在讀取時邊算大小，超過就回 413。
+    轉發端點（/v1/…）自己用 relay.read_body_limited 做同一件事、回 OpenAI 格式的錯誤，跳過避免重複。
+    """
+
+    METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+    def __init__(self, app, limit: int):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] not in self.METHODS
+                or scope["path"].startswith("/v1/")):
+            await self.app(scope, receive, send)
+            return
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > self.limit:
+            await self._reject(send)
+            return
+        chunks, size = [], 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body = message.get("body", b"")
+            size += len(body)
+            if size > self.limit:  # 沒有 Content-Length 的分段上傳也要邊讀邊算
+                await self._reject(send)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        body, replayed = b"".join(chunks), False
+
+        async def replay():
+            # 內容只送一次；之後交回原本的 receive，串流回應才收得到使用者斷線的通知
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+    async def _reject(self, send):
+        body = json.dumps({"detail": f"請求內容超過上限 {self.limit} bytes"}, ensure_ascii=False).encode()
+        await send({"type": "http.response.start", "status": 413, "headers": [
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode()),
+        ]})
+        await send({"type": "http.response.body", "body": body})
 
 
 def create_app(
@@ -100,7 +157,10 @@ def create_app(
             await state.http.aclose()
             await rpc_http.aclose()
 
-    app = FastAPI(title="AI 模型轉發站", lifespan=lifespan)
+    # 公開文件頁（/docs、/redoc、/openapi.json）會把整份 API 連後台路徑與參數一起送給任何人，關掉
+    app = FastAPI(title="AI 模型轉發站", lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(BodySizeLimit, limit=settings.max_body_bytes)
     app.add_exception_handler(relay.OpenAIError, relay.openai_error_handler)
     app.include_router(relay.router)
     app.include_router(apis.router)

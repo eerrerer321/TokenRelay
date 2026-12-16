@@ -2,7 +2,7 @@
 
 SQLite 使用內建的 online backup API，並以唯讀模式開啟來源資料庫、檢查完整性與資料表結構、
 先寫入暫存檔並驗證後再原子替換（atomic promotion），失敗時絕不留下損毀的 .db 檔或輪替舊備份。
-PostgreSQL 透過 pg_dump（自訂格式）與 pg_restore --list 驗證，連線帳密只經由環境變數傳遞，
+PostgreSQL 透過 pg_dump（自訂格式）與 pg_restore 驗證目錄和帳本版本，連線帳密只經由環境變數傳遞，
 絕不出現在命令列參數或錯誤訊息中。
 """
 
@@ -20,20 +20,10 @@ from pathlib import Path
 
 from sqlalchemy.engine import make_url
 
+from app.db import BOUND_TABLES, PROJECT_REQUIRED_TABLES, SCHEMA_TABLES, SCHEMA_VERSION, check_schema_tables
+
 PREFIX = "relay-"
-PROJECT_REQUIRED_TABLES: tuple[str, ...] = (
-    "users",
-    "web_sessions",
-    "password_resets",
-    "api_keys",
-    "usage_logs",
-    "ledger",
-    "deposit_orders",
-    "chain_transfers",
-    "chain_cursors",
-)
-BOUND_TABLES = ("database_identity", "manual_adjustments", "usage_resolutions", "usage_references",
-                "daily_budget_reserves", "deposit_order_targets", "usage_overages")
+_VERSIONED_TABLES = SCHEMA_TABLES[SCHEMA_VERSION] - SCHEMA_TABLES[None]
 
 _BACKUP_NAME_RE = re.compile(r"^relay-(\d{8}-\d{6})(?:_(\d+))?(\.(?:db|dump))$")
 
@@ -87,6 +77,19 @@ def _sqlite_path_from_url(database_url: str) -> Path:
     return Path(db)
 
 
+def _check_backup_tables(
+    tables: set[str], required_tables: Sequence[str] | None, version: int | None, label: str,
+) -> None:
+    if tables & _VERSIONED_TABLES:
+        try:
+            check_schema_tables(tables, version)
+        except ValueError as exc:
+            raise ValueError(f"{label}{exc}") from None
+    missing = [name for name in required_tables or () if name not in tables]
+    if missing:
+        raise ValueError(f"{label}缺少必要資料表：{', '.join(missing)}")
+
+
 def _validate_sqlite_connection(
     conn: sqlite3.Connection,
     *,
@@ -106,12 +109,13 @@ def _validate_sqlite_connection(
     if not tables:
         raise ValueError(f"{label}沒有任何資料表（疑為空白資料庫），拒絕備份")
 
-    if required_tables:
-        if tables.intersection(BOUND_TABLES):
-            required_tables = (*required_tables, *BOUND_TABLES)
-        missing = [name for name in required_tables if name not in tables]
-        if missing:
-            raise ValueError(f"{label}缺少必要資料表：{', '.join(missing)}")
+    version = None
+    if "database_identity" in tables:
+        rows = conn.execute("SELECT id, schema_version FROM database_identity LIMIT 2").fetchall()
+        if len(rows) != 1 or rows[0][0] != 1:
+            raise ValueError(f"{label}的 database_identity 紀錄異常")
+        version = rows[0][1]
+    _check_backup_tables(tables, required_tables, version, label)
 
     if require_nonempty_users:
         if "users" not in tables:
@@ -200,6 +204,36 @@ def _scrub_secret(text: str, secret: str | None, database_url: str) -> str:
     return cleaned
 
 
+def _postgres_dump_version(pg_restore: str, dump: Path) -> int:
+    # 僅擷取這份備份中的身分表，不連線還原。輸出含 recovery_key，不得寫入檔案或錯誤訊息。
+    result = subprocess.run(
+        [pg_restore, "--data-only", "--schema", "public", "--table", "database_identity",
+         "--file", "-", str(dump)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    error = "PostgreSQL 備份檔的 database_identity 版本驗證失敗"
+    if result.returncode != 0:
+        raise ValueError(error)
+    # pg_dump 預設以 COPY 匯出；依欄名定位，且必須只有一列 id=1。
+    lines = result.stdout.split("\n")
+    headers = [i for i, line in enumerate(lines) if line.startswith("COPY ")]
+    if len(headers) != 1:
+        raise ValueError(error)
+    start = headers[0]
+    header = re.fullmatch(r"COPY public\.database_identity \(([^)]+)\) FROM stdin;", lines[start])
+    if not header or start + 2 >= len(lines) or lines[start + 2] != r"\.":
+        raise ValueError(error)
+    columns = [name.strip() for name in header.group(1).split(",")]
+    values = lines[start + 1].split("\t")
+    if len(values) != len(columns) or len(set(columns)) != len(columns):
+        raise ValueError(error)
+    row = dict(zip(columns, values))
+    version = row.get("schema_version", "")
+    if row.get("id") != "1" or not re.fullmatch(r"[1-9][0-9]{0,8}", version):
+        raise ValueError(error)
+    return int(version)
+
+
 def backup_postgres(
     database_url: str,
     out_dir: Path,
@@ -286,14 +320,9 @@ def backup_postgres(
             detail = _scrub_secret(verify.stderr.strip() or verify.stdout.strip(), url.password, database_url)
             raise ValueError(f"pg_restore 驗證備份檔失敗：{detail or '目錄清單為空'}")
 
-        if required_tables:
-            toc = verify.stdout
-            tables = set(re.findall(r"\bTABLE\s+public\s+(\w+)\b", toc))
-            if tables.intersection(BOUND_TABLES):
-                required_tables = (*required_tables, *BOUND_TABLES)
-            missing = [name for name in required_tables if name not in tables]
-            if missing:
-                raise ValueError(f"PostgreSQL 備份檔缺少必要資料表：{', '.join(missing)}")
+        tables = set(re.findall(r"\bTABLE\s+public\s+(\w+)\b", verify.stdout))
+        version = _postgres_dump_version(pg_restore, tmp_path) if "database_identity" in tables else None
+        _check_backup_tables(tables, required_tables, version, "PostgreSQL 備份檔")
 
         dest = _promote_atomic(tmp_path, out_dir, stamp, ".dump")
     except OSError as exc:

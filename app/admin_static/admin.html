@@ -26,6 +26,8 @@
                                  type="button" role="tab">收益試算</button></li>
     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-models"
                                  type="button" role="tab">模型與價格</button></li>
+    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-referral"
+                                 type="button" role="tab">邀請回饋</button></li>
     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-users"
                                  type="button" role="tab">使用者</button></li>
     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-reconciliation"
@@ -86,7 +88,7 @@
         </div></div></div>
         <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body">
           <div class="small text-body-secondary">毛利（美元）</div><div class="fs-4" id="rev-profit">-</div>
-          <div class="small text-body-secondary">只算知道上游花多少的請求</div>
+          <div class="small text-body-secondary" id="rev-net"></div>
         </div></div></div>
         <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body">
           <div class="small text-body-secondary">上游花費不知道</div><div class="fs-4" id="rev-unknown">-</div>
@@ -109,7 +111,7 @@
         上游花費：上游有回報實際花費（opencode、OpenRouter）就用回報值；沒有就用模型的「進價」× token 數估算（算進「估算」筆數）；
         進價沒填、按張數計費的圖片，或上游沒回用量（中途斷線等）就算「不知道」。
         opencode Go 額度內的請求實際花費是 0，用掉的方案額度另外列在「Go 方案額度」。
-        只統計升級到這個版本之後的紀錄。
+        毛利與回饋淨額按請求建立時間歸屬；「邀請回饋」分頁按實際入帳時間統計，跨日結案時兩者可能不同。
       </div>
     </section>
 
@@ -132,6 +134,74 @@
           </thead>
           <tbody id="model-list"></tbody>
         </table>
+      </div>
+    </section>
+
+    <!-- ============================================================ 邀請回饋 -->
+    <section class="tab-pane fade" id="tab-referral" role="tabpanel">
+      <div id="referral-readonly" class="alert alert-warning d-none">伺服器不是從 config.ini 啟動的，只能看、不能改。</div>
+      <div class="row g-3 mb-3">
+        <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body">
+          <div class="small text-body-secondary">已發出回饋（美元）</div><div class="fs-4" id="ref-paid">-</div>
+          <div class="small text-body-secondary">待核款結案後才計入</div>
+        </div></div></div>
+        <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body">
+          <div class="small text-body-secondary">本月發出（美元）</div><div class="fs-4" id="ref-month">-</div>
+          <div class="small text-body-secondary">台灣時間每月 1 日歸零</div>
+        </div></div></div>
+        <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body">
+          <div class="small text-body-secondary">被邀請的帳號</div><div class="fs-4" id="ref-invited">-</div>
+          <div class="small text-body-secondary">用邀請碼註冊的人數</div>
+        </div></div></div>
+        <div class="col-6 col-lg-3"><div class="card h-100"><div class="card-body">
+          <div class="small text-body-secondary">目前回饋比例</div><div class="fs-4" id="ref-current">-</div>
+          <div class="small text-body-secondary" id="ref-registration"></div>
+        </div></div></div>
+      </div>
+      <div class="card mb-3">
+        <div class="card-header">設定 <span class="small text-body-secondary">（儲存後直接寫回 config.ini，不用重啟）</span></div>
+        <div class="card-body">
+          <form id="referral-form" class="row g-3 align-items-end">
+            <div class="col-12 col-md-4">
+              <label class="form-label" for="ref-rate">毛利回饋比例（%）</label>
+              <input class="form-control font-monospace" id="ref-rate" name="rate_percent" inputmode="decimal" required disabled>
+              <div class="form-text">0～100，最多兩位小數。0 = 暫停發放。</div>
+            </div>
+            <div class="col-12 col-md-4">
+              <label class="form-label" for="ref-cap">每人每月上限（美元）</label>
+              <input class="form-control font-monospace" id="ref-cap" name="monthly_cap_usd" inputmode="decimal" placeholder="20" disabled>
+              <div class="form-text">每位邀請人共用一個上限。留空恢復預設 20 美元。</div>
+            </div>
+            <div class="col-12 col-md-4">
+              <button class="btn btn-primary" id="referral-save" type="submit" disabled>儲存</button>
+            </div>
+          </form>
+          <div class="mt-3" id="ref-preview" aria-live="polite"></div>
+          <div class="small text-body-secondary mt-2">
+            每個使用者都有自己的邀請碼，註冊時填誰的碼就歸誰。<code>[site] invite_code</code> 是站長專用的全站邀請碼，用它註冊不算任何人的邀請。
+            設定從下一筆預扣生效，進行中與待核請求沿用原設定。待核款以結案後實收計算；成本優先採上游回報，沒回報則用模型進價估算，仍不明或無正毛利就不發。
+            opencode Go 方案額度內的請求，用掉的額度也算成本。
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header d-flex justify-content-between align-items-center">
+          <span>邀請人</span>
+          <button class="btn btn-sm btn-outline-secondary" id="inviters-refresh" type="button">重新整理</button>
+        </div>
+        <div class="card-body">
+          <div class="table-responsive">
+            <table class="table table-sm align-middle">
+              <thead><tr><th>邀請人</th><th>邀請碼</th><th>邀請的帳號（註冊時間）</th>
+                <th class="text-end">累積回饋</th><th class="text-end">本月</th><th>狀態</th><th></th></tr></thead>
+              <tbody id="inviter-list"></tbody>
+            </table>
+          </div>
+          <div class="small text-body-secondary">
+            停用 = 別人不能再用這組碼註冊，他邀請過的朋友之後的消費（包括正在進行中的請求）也不再發回饋；已發的不會追回，要追回請到「使用者」調整餘額。
+            恢復後只從之後的消費開始算，停用期間的不補發。
+          </div>
+        </div>
       </div>
     </section>
 
@@ -308,6 +378,12 @@
             </select></div>
           <div class="col-md-4" data-kinds="chat"><label class="form-label" for="f-image">一張圖最多算幾 tokens（0 = 不收圖片）</label>
             <input class="form-control" id="f-image" name="image_tokens" inputmode="numeric"></div>
+          <div class="col-md-4" data-kinds="chat"><label class="form-label" for="f-tools">工具呼叫</label>
+            <select class="form-select" id="f-tools" name="tools">
+              <option value="true">支援（可當 agent 用）</option>
+              <option value="false">不支援（純聊天）</option>
+            </select>
+            <div class="form-text">上游不支援時選「純聊天」：帶工具的請求直接拒絕、不收費，客戶端也會標示。</div></div>
         </div>
       </div>
       <div class="modal-footer">

@@ -106,9 +106,73 @@ class Ledger(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     amount_micro: Mapped[int] = mapped_column(BigInteger)
-    kind: Mapped[str] = mapped_column(String(16))  # hold / settle / deposit / deposit_manual / adjust
+    kind: Mapped[str] = mapped_column(String(16))  # hold / settle / deposit / deposit_manual / adjust / refund / referral / referral_reverse
     ref: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class ReferralCode(Base):
+    """每個使用者一組邀請碼。停用後別人就不能再用這組碼註冊。"""
+
+    __tablename__ = "referral_codes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
+    code: Mapped[str] = mapped_column(String(16), unique=True)
+    is_active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class Referral(Base):
+    """誰邀請了誰。一個新帳號最多只會被紀錄一次。"""
+
+    __tablename__ = "referrals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    invitee_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
+    inviter_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class ReferralCommission(Base):
+    """每一筆消費分給邀請人的回饋。
+
+    usage_id 唯一：結算重試不會重複給。rate_bp 是當時的比例（basis point，1000 = 10%），
+    之後調整比例不會改到歷史。reversed_micro 是退款時追回的金額。
+    """
+
+    __tablename__ = "referral_commissions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    usage_id: Mapped[int] = mapped_column(ForeignKey("usage_logs.id"), unique=True)
+    inviter_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    invitee_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    base_micro: Mapped[int] = mapped_column(BigInteger)  # 站方毛利（實收 - 上游花費）
+    rate_bp: Mapped[int]  # 當時的比例
+    amount_micro: Mapped[int] = mapped_column(BigInteger)  # 實際發出的回饋
+    reversed_micro: Mapped[int] = mapped_column(BigInteger, default=0)  # 退款追回
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class ReferralTerms(Base):
+    """有邀請關係的用量在預扣時固定條件；待核、重啟都用同一份。"""
+
+    __tablename__ = "referral_terms"
+
+    usage_id: Mapped[int] = mapped_column(ForeignKey("usage_logs.id"), primary_key=True)
+    rate_bp: Mapped[int]
+    monthly_cap_micro: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class ReferralMonth(Base):
+    """每位邀請人當月的已發額及不足 1 micro-USD 的尾數（單位為萬分之一 micro-USD）。"""
+
+    __tablename__ = "referral_months"
+
+    inviter_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    month_start: Mapped[datetime] = mapped_column(primary_key=True)
+    paid_micro: Mapped[int] = mapped_column(BigInteger)
+    remainder: Mapped[int]
 
 
 class DepositOrder(Base):

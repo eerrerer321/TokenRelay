@@ -310,6 +310,9 @@ async def test_resolution_confirm_partial_full_atomic_once_and_budget_safety(env
                               json={"net_cost_micro": 1001, "note": "x"}, headers=ADMIN)).status_code == 409
     u_extra = await place_hold(sm, user_id=uid, api_key_id=kid, model="gpt-test", stream=False, hold=400, upstream="fake")
     assert await settle(sm, u_extra, cost=400, status="error")
+    for invalid_usd in ("1e9999999", "1e-9999999", "0.100000000000000000000000000001"):
+        assert (await client.post(f"/admin/api/reconciliation/{u_extra}/resolve",
+                                  json={"net_usd": invalid_usd, "note": "invalid"}, headers=ADMIN)).status_code == 400
     assert (await client.post(f"/admin/api/reconciliation/{u_extra}/resolve",
                               json={"net_cost_micro": 401, "note": "too high"}, headers=ADMIN)).status_code == 400
     assert (await client.post(f"/admin/api/reconciliation/{u_extra}/resolve",

@@ -20,6 +20,7 @@ async def test_index_is_served_with_security_headers(h):
     assert "'unsafe-inline'" not in csp  # 允許 inline script 的話，CSP 擋 XSS 的效果就沒了
     assert r.headers["x-frame-options"] == "DENY"
     assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["strict-transport-security"] == "max-age=31536000"
 
     js = await h.client.get("/app.js")
     assert js.status_code == 200
@@ -34,9 +35,33 @@ async def test_api_routes_are_not_shadowed_by_web_files(h):
     assert r.status_code == 401
     assert r.json()["error"]["code"] == "invalid_api_key"  # 工具看得懂的 OpenAI 錯誤格式
     assert (await h.client.get("/api/me")).status_code == 401
-    docs = await h.client.get("/docs")
-    assert docs.status_code == 200
-    assert "content-security-policy" not in docs.headers  # /docs 用 inline script，不能套網頁的 CSP
+
+
+async def test_api_docs_are_not_public(h):
+    """公開文件頁會把整份 API（含後台路徑與參數）送給任何人，一律關掉。"""
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert (await h.client.get(path)).status_code == 404, path
+
+
+async def test_oversized_body_is_rejected_before_it_is_read(h):
+    """免 API key 的端點也要有大小上限：不能在整包讀進記憶體之後才檢查欄位。"""
+    r = await h.client.post("/api/login", content=b"x" * 1_000_001, headers={"content-type": "application/json"})
+    assert r.status_code == 413
+    assert "上限" in r.json()["detail"]
+    # 正常大小的請求不受影響（這個帳號不存在，回 401 而不是 413）
+    ok = await h.client.post("/api/login", json={"email": "nobody@example.com", "password": "whatever-1"})
+    assert ok.status_code == 401
+
+
+async def test_oversized_chunked_body_is_rejected_on_api(h):
+    """不帶 Content-Length、用分段上傳的大請求，也要在讀取途中就擋下。"""
+
+    async def chunks():
+        for _ in range(20):
+            yield b"x" * 100_000
+
+    r = await h.client.post("/api/login", content=chunks(), headers={"content-type": "application/json"})
+    assert r.status_code == 413
 
 
 async def test_web_files_cannot_reach_outside_static_dir(h):
@@ -51,22 +76,27 @@ async def test_model_prices_require_login_and_hide_upstream(h):
     await h.add_model("text-only", input_price=300_000, output_price=1_200_000, max_output_tokens=8192,
                       cached_input_price=30_000)
     await h.add_model("vision", image_tokens=1000)
+    await h.add_model("chat-only", tools=False)
     await h.add_model("painter", kind="image", input_price=None, output_price=None, image_price=40_000)
     session_token = await h.register_login()
     r = await h.client.get("/api/models", headers=auth(session_token))
     assert r.status_code == 200
     assert r.json() == [
+        # 純聊天：標示不支援工具，Codex（responses）、Claude Code（messages）設定頁也不列出
+        {"name": "chat-only", "kind": "chat", "input_price_usd": "1.000000", "cached_input_price_usd": "1.000000",
+         "output_price_usd": "2.000000", "image_price_usd": None, "max_output_tokens": 100,
+         "accepts_images": False, "tools": False, "responses": False, "messages": False},
         # 圖片模型只有每張價格，其他價格欄位是 null（網頁顯示「—」）
         {"name": "painter", "kind": "image", "input_price_usd": None, "cached_input_price_usd": None,
          "output_price_usd": None, "image_price_usd": "0.040000", "max_output_tokens": 100,
-         "accepts_images": False, "responses": False, "messages": False},
+         "accepts_images": False, "tools": False, "responses": False, "messages": False},
         {"name": "text-only", "kind": "chat", "input_price_usd": "0.300000", "cached_input_price_usd": "0.030000",
          "output_price_usd": "1.200000", "image_price_usd": None, "max_output_tokens": 8192,
-         "accepts_images": False, "responses": True, "messages": True},
+         "accepts_images": False, "tools": True, "responses": True, "messages": True},
         # 沒設定快取價 → 顯示跟輸入價一樣（快取不打折）
         {"name": "vision", "kind": "chat", "input_price_usd": "1.000000", "cached_input_price_usd": "1.000000",
          "output_price_usd": "2.000000", "image_price_usd": None, "max_output_tokens": 100,
-         "accepts_images": True, "responses": True, "messages": True},
+         "accepts_images": True, "tools": True, "responses": True, "messages": True},
     ]
     # 上游的 key、網址、真實模型名稱都不能出現在給使用者看的資料裡
     for secret in (UPSTREAM_SECRET, "http://upstream", "up-text-only", "fake"):

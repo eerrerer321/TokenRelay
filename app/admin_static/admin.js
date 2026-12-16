@@ -163,9 +163,10 @@ function toggleModel(model, input) {
 // 表單欄位 → config.ini 的名稱
 const FIELDS = ["kind", "upstream", "upstream_model", "input_price", "cached_input_price", "output_price",
   "image_price", "cost_image_price", "cost_input_price", "cost_cached_input_price", "cost_output_price", "max_output_tokens",
-  "max_tokens_field", "image_tokens"];
+  "max_tokens_field", "image_tokens", "tools"];
 const PRICE_FIELDS = new Set(FIELDS.filter((f) => f.endsWith("_price")));
-const DEFAULTS = { kind: "chat", max_output_tokens: "4096", max_tokens_field: "max_tokens", image_tokens: "0" };
+const DEFAULTS = { kind: "chat", max_output_tokens: "4096", max_tokens_field: "max_tokens", image_tokens: "0",
+  tools: "true" };
 const KIND_LABELS = { chat: "對話", embedding: "embeddings", image: "產生圖片", speech: "文字轉語音" };
 const KIND_HINTS = {
   chat: "使用者用 /v1/chat/completions。上游設了 responses = true 或 anthropic_base_url，也能用 Codex CLI、Claude Code。",
@@ -557,6 +558,8 @@ function renderRevenue() {
   $("rev-allowance").textContent = t.allowance === "0.000000" ? "" : `另用掉 Go 方案額度 ${money(t.allowance)}`;
   $("rev-profit").textContent = money(t.profit);
   $("rev-profit").classList.toggle("text-danger", String(t.profit).startsWith("-"));
+  $("rev-net").textContent = `扣掉邀請回饋 ${money(t.referral)} → 淨額 ${money(t.net_profit)}`;
+  $("rev-net").classList.toggle("text-danger", String(t.net_profit).startsWith("-"));
   $("rev-unknown").textContent = `${t.unknown} 筆`;
   $("rev-unknown-revenue").textContent = t.unknown ? `這些請求收了 ${money(t.unknown_revenue)}，沒算進毛利` : "";
   const tbody = $("revenue-list");
@@ -576,6 +579,103 @@ async function loadRevenue() {
 }
 
 $("revenue-refresh").addEventListener("click", () => guarded(loadRevenue));
+
+// ---------------------------------------------------------------- 邀請回饋
+
+function previewReferral() {
+  const rate = $("ref-rate").value.trim().replace(/%$/, "").trim();
+  const cap = toMicro($("ref-cap").value.trim() || "20");
+  const valid = /^\d{1,3}(\.\d{1,2})?$/.test(rate) && Number(rate) <= 100 && cap > 0;
+  $("ref-preview").textContent = valid
+    ? `試算：朋友實付 10 美元，上游成本 8 美元。假設本月尚未領取，邀請人可得 ${
+        fromMicro(Math.min(cap, Math.round(Number(rate) * 20000)))} 美元。`
+    : "請確認回饋比例與每月上限。";
+}
+
+for (const id of ["ref-rate", "ref-cap"]) $(id).addEventListener("input", previewReferral);
+
+function renderReferral(d) {
+  $("referral-readonly").classList.toggle("d-none", d.editable);
+  $("referral-save").disabled = $("ref-rate").disabled = $("ref-cap").disabled = !d.editable;
+  $("ref-paid").textContent = money(d.paid_usd);
+  $("ref-month").textContent = money(d.this_month_usd);
+  $("ref-invited").textContent = d.invited;
+  $("ref-current").textContent = d.rate_percent + "%";
+  $("ref-registration").textContent = d.registration_open ? "已開放邀請註冊" : "新帳號註冊已關閉";
+  $("ref-rate").value = d.rate_percent;
+  $("ref-cap").value = d.monthly_cap_usd === null ? "" : trimPrice(d.monthly_cap_usd);
+  previewReferral();
+}
+
+let referralBusy = false;
+async function loadReferral() {
+  if (referralBusy) return;
+  referralBusy = true;
+  $("referral-save").disabled = $("ref-rate").disabled = $("ref-cap").disabled = true;
+  try {
+    renderReferral(await api("/admin/api/referral"));
+  } finally {
+    referralBusy = false;
+  }
+}
+
+$("referral-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (referralBusy || $("referral-save").disabled) return;
+  guarded(async () => {
+    const values = { rate_percent: $("ref-rate").value.trim(), monthly_cap_usd: $("ref-cap").value.trim() };
+    referralBusy = true;
+    $("referral-save").disabled = $("ref-rate").disabled = $("ref-cap").disabled = true;
+    try {
+      renderReferral(await api("/admin/api/referral", { method: "PUT", body: { values } }));
+      showAlert("已儲存，從下一筆預扣開始套用新設定。", "success");
+    } catch (error) {
+      $("referral-save").disabled = $("ref-rate").disabled = $("ref-cap").disabled = false;
+      throw error;
+    } finally {
+      referralBusy = false;
+    }
+  });
+});
+
+async function loadInviters() {
+  const rows = await api("/admin/api/referral/inviters");
+  const tbody = $("inviter-list");
+  if (!rows.length) return emptyRow(tbody, 7, "還沒有人用個人邀請碼邀請朋友");
+  tbody.replaceChildren(...rows.map((r) => el("tr", {},
+    el("td", {}, `#${r.user_id} ${r.email}`),
+    el("td", { class: "font-monospace small" }, r.code || ""),
+    el("td", { class: "small" }, ...r.invitees.map((i) =>
+      el("div", {}, `#${i.user_id} ${i.email}（${fmtTime(i.created_at)}）`))),
+    el("td", { class: "text-end font-monospace" }, money(r.paid_usd)),
+    el("td", { class: "text-end font-monospace" }, money(r.this_month_usd)),
+    el("td", {}, el("span", { class: "badge " + (r.active ? "text-bg-success" : "text-bg-secondary") },
+      r.active ? "正常" : "已停用")),
+    el("td", { class: "text-end" }, r.code === null ? null :
+      el("button", { class: "btn btn-sm " + (r.active ? "btn-outline-danger" : "btn-outline-primary"),
+                     type: "button", onclick: (e) => toggleInviter(r, e.currentTarget) },
+        r.active ? "停用" : "恢復")),
+  )));
+}
+
+function toggleInviter(row, button) {
+  const message = row.active
+    ? `確定要停用 ${row.email} 的邀請碼？\n別人不能再用這組碼註冊，他邀請的 ${row.invitees.length} 個帳號之後的消費也不再發回饋。已發的不會追回。`
+    : `確定要恢復 ${row.email} 的邀請碼？只從之後的消費開始發回饋，停用期間的不補發。`;
+  if (!confirm(message)) return;
+  button.disabled = true;
+  guarded(async () => {
+    try {
+      await api(`/admin/api/referral/inviters/${row.user_id}`, { method: "PUT", body: { active: !row.active } });
+      showAlert(row.active ? `已停用 ${row.email} 的邀請碼。` : `已恢復 ${row.email} 的邀請碼。`, "success");
+      await loadInviters();
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+$("inviters-refresh").addEventListener("click", () => guarded(loadInviters));
 
 // ---------------------------------------------------------------- 異常對帳
 
@@ -789,6 +889,7 @@ $("recon-next").addEventListener("click", () => {
 // ---------------------------------------------------------------- 分頁
 
 const LOADERS = { "#tab-overview": loadOverview, "#tab-revenue": loadRevenue, "#tab-models": loadModels,
+                  "#tab-referral": () => Promise.all([loadReferral(), loadInviters()]),
                   "#tab-users": loadUsers, "#tab-reconciliation": loadReconciliation };
 for (const button of document.querySelectorAll('[data-bs-toggle="tab"]')) {
   button.addEventListener("shown.bs.tab", () => guarded(LOADERS[button.dataset.bsTarget]));

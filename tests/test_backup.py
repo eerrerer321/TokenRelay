@@ -25,13 +25,29 @@ def make_db(path: Path, rows: list[int]) -> None:
     conn.close()
 
 
-def make_project_db(path: Path, *, with_user: bool = True) -> None:
+def project_tables(version: int | None) -> set[str]:
+    if version is None:
+        return set(PROJECT_REQUIRED_TABLES)
+    names = set(Base.metadata.tables)
+    if version < 3:
+        names -= {"referral_terms", "referral_months"}
+    if version < 2:
+        names -= {"referral_codes", "referrals", "referral_commissions"}
+    return names
+
+
+def make_project_db(path: Path, *, with_user: bool = True, version: int | None = 3) -> None:
     engine = create_engine(f"sqlite:///{path.as_posix()}")
     try:
-        Base.metadata.create_all(engine)
+        Base.metadata.create_all(engine, tables=[Base.metadata.tables[t] for t in project_tables(version)])
     finally:
         engine.dispose()
     with sqlite3.connect(path) as conn:
+        if version is not None:
+            conn.execute(
+                "INSERT INTO database_identity (id, chain, chain_id, recovery_key, schema_version) "
+                "VALUES (?, ?, ?, ?, ?)", (1, "test", 97, "fake-key", version),
+            )
         if with_user:
             conn.execute(
                 "INSERT INTO users (email, password_hash, balance_micro, created_at) "
@@ -39,6 +55,45 @@ def make_project_db(path: Path, *, with_user: bool = True) -> None:
             )
         conn.commit()
     conn.close()
+
+
+@pytest.mark.parametrize("version", [None, 1, 2, 3])
+def test_sqlite_backup_before_or_after_upgrade(tmp_path, version):
+    db = tmp_path / "source.db"
+    make_project_db(db, version=version)
+    dest = backup_sqlite(f"sqlite:///{db.as_posix()}", tmp_path / "out", keep=1,
+                         required_tables=PROJECT_REQUIRED_TABLES)
+    with sqlite3.connect(dest) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert tables == project_tables(version)
+        if version is not None:
+            assert conn.execute("SELECT schema_version FROM database_identity").fetchall() == [(version,)]
+    conn.close()
+
+
+@pytest.mark.parametrize("version, damage, message", [
+    (1, "DROP TABLE usage_overages", "usage_overages"),
+    (2, "DROP TABLE referrals", "referrals"),
+    (3, "DROP TABLE referral_months", "referral_months"),
+    (3, "UPDATE database_identity SET schema_version=2", "版本混搭"),
+    (3, "DELETE FROM database_identity", "database_identity"),
+    (3, "DROP TABLE database_identity", "版本混搭"),
+    (4, None, "版本不相容"),
+])
+def test_sqlite_bad_version_or_table_set_never_rotates(tmp_path, version, damage, message):
+    db = tmp_path / "source.db"
+    make_project_db(db, version=version)
+    if damage:
+        with sqlite3.connect(db) as conn:
+            conn.execute(damage)
+        conn.close()
+    out = tmp_path / "out"
+    out.mkdir()
+    old = out / "relay-20260101-000000.db"
+    old.write_bytes(b"old")
+    with pytest.raises(ValueError, match=message):
+        backup_sqlite(f"sqlite:///{db.as_posix()}", out, keep=1, required_tables=PROJECT_REQUIRED_TABLES)
+    assert list(out.iterdir()) == [old]
 
 
 def test_backup_copies_data_and_keeps_newest(tmp_path):
@@ -322,6 +377,59 @@ def test_postgres_backup_failure_scrubs_secret_and_keeps_existing(tmp_path, monk
         backup_postgres("postgresql+asyncpg://alice:supersecret@db.internal:5432/relay", out, keep=1)
     assert "supersecret" not in str(exc.value)
     assert [p.name for p in out.iterdir()] == [existing.name]
+
+
+@pytest.mark.parametrize("version, damage, message", [
+    (1, None, None), (2, None, None), (3, None, None),
+    (1, "manual_adjustments", "manual_adjustments"),
+    (2, "referral_codes", "referral_codes"),
+    (3, "referral_terms", "referral_terms"),
+    (3, "mixed", "版本混搭"),
+    (4, None, "版本不相容"),
+    (3, "restore_error", "database_identity"),
+    (3, "no_row", "database_identity"),
+    (3, "two_rows", "database_identity"),
+    (3, "bad_version", "database_identity"),
+])
+def test_postgres_checks_identity_in_dump_only(tmp_path, monkeypatch, capsys, version, damage, message):
+    tables = project_tables(version)
+    tables.discard(damage)
+    toc = "\n".join(f"1; 1259 100 TABLE public {t} alice" for t in tables)
+    marker = "FAKE-RECOVERY-KEY"
+    raw_version = {"mixed": "2", "bad_version": marker}.get(damage, str(version))
+    row = f"1\t{raw_version}\ttest\t97\t{marker}\n"
+    data = ("-- data\nCOPY public.database_identity (id, schema_version, chain, chain_id, recovery_key) FROM stdin;\n"
+            + row * {"no_row": 0, "two_rows": 2}.get(damage, 1) + "\\.\n")
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        if cmd[0] == "pg_dump":
+            Path(cmd[cmd.index("--file") + 1]).write_bytes(b"fake-dump")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        assert cmd[0] == "pg_restore"
+        assert cmd[-1] == commands[0][commands[0].index("--file") + 1]
+        if "--list" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=toc, stderr="")
+        assert cmd[1:-1] == ["--data-only", "--schema", "public", "--table", "database_identity", "--file", "-"]
+        assert kwargs["capture_output"]
+        return subprocess.CompletedProcess(cmd, int(damage == "restore_error"), stdout=data, stderr=marker)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    url = "postgresql+asyncpg://alice:supersecret@db.internal:5432/relay"
+    if message:
+        old = tmp_path / "relay-20260101-000000.dump"
+        old.write_bytes(b"old")
+        with pytest.raises(ValueError, match=message) as exc:
+            backup_postgres(url, tmp_path, keep=1, required_tables=PROJECT_REQUIRED_TABLES)
+        assert marker not in str(exc.value)
+        assert list(tmp_path.iterdir()) == [old]
+    else:
+        dest = backup_postgres(url, tmp_path, keep=1, required_tables=PROJECT_REQUIRED_TABLES)
+        assert list(tmp_path.iterdir()) == [dest]
+    assert len(commands) == 3
+    assert marker not in str(capsys.readouterr()) + str(commands)
 
 
 async def test_cli_backup_postgres_dispatch(tmp_path, monkeypatch):

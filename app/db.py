@@ -26,6 +26,13 @@ def taiwan_day_start(now_utc: datetime) -> datetime:
     return today.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def taiwan_month_start(now_utc: datetime) -> datetime:
+    """台灣時間「這個月 1 日 00:00」，換回不含時區的 UTC。邀請回饋的每月上限從這裡起算。"""
+    today = now_utc.replace(tzinfo=timezone.utc).astimezone(TAIWAN).replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0)
+    return today.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def make_engine(url: str) -> AsyncEngine:
     if not url.startswith("sqlite"):
         return create_async_engine(url, pool_pre_ping=True)
@@ -49,11 +56,45 @@ def make_sessionmaker(engine: AsyncEngine, *, recovery_key: str | None = None) -
     return async_sessionmaker(engine, expire_on_commit=False, info={"recovery_key": recovery_key})
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
+# 啟動、離線升級和備份共用同一份版本清單。None 只代表尚未綁定環境的舊帳本。
+PROJECT_REQUIRED_TABLES = (
+    "users", "web_sessions", "password_resets", "api_keys", "usage_logs", "ledger",
+    "deposit_orders", "chain_transfers", "chain_cursors",
+)
+BOUND_TABLES = ("database_identity", "manual_adjustments", "usage_resolutions", "usage_references",
+                "daily_budget_reserves", "deposit_order_targets", "usage_overages")
+V2_NEW_TABLES = frozenset({"referral_codes", "referrals", "referral_commissions"})
+V3_NEW_TABLES = frozenset({"referral_terms", "referral_months"})
+_V1_TABLES = frozenset(PROJECT_REQUIRED_TABLES + BOUND_TABLES)
+SCHEMA_TABLES = {
+    None: frozenset(PROJECT_REQUIRED_TABLES),
+    1: _V1_TABLES,
+    2: _V1_TABLES | V2_NEW_TABLES,
+    3: _V1_TABLES | V2_NEW_TABLES | V3_NEW_TABLES,
+}
+
+
+def check_schema_tables(existing: set[str], version: int | None) -> None:
+    if version not in SCHEMA_TABLES or ("database_identity" in existing and type(version) is not int):
+        raise ValueError("版本不相容，請先離線檢查")
+    expected = SCHEMA_TABLES[version]
+    missing = expected - existing
+    if missing:
+        raise ValueError(f"缺少必要資料表：{', '.join(sorted(missing))}")
+    mixed = (existing & SCHEMA_TABLES[SCHEMA_VERSION]) - expected
+    if mixed:
+        raise ValueError(f"版本混搭，出現新版資料表：{', '.join(sorted(mixed))}")
+
+
+def _create_new_tables(conn, existing: set[str]) -> None:
+    # 來源版本已確認完整。只建新增表；若有同名檢視表，必須失敗回滾，不能跳過後寫入新版號。
+    additions = SCHEMA_TABLES[SCHEMA_VERSION] - existing
+    tables = [Base.metadata.tables[name] for name in sorted(additions)]
+    Base.metadata.create_all(conn, tables=tables, checkfirst=False)
 
 
 def _check_schema(conn, chain: str, chain_id: int | None, adopt: bool) -> str:
-    from app.backup import BOUND_TABLES, PROJECT_REQUIRED_TABLES
     from app.models import ChainCursor, ChainTransfer, DatabaseIdentity, DepositOrder
 
     inspector = inspect(conn)
@@ -67,22 +108,31 @@ def _check_schema(conn, chain: str, chain_id: int | None, adopt: bool) -> str:
                 raise RuntimeError(f"資料表 {table.name} 缺少欄位 {sorted(missing)}，請先離線遷移")
 
     if identity.name in existing:
-        row = conn.execute(select(identity).where(identity.c.id == 1)).first()
-        if not row or row.schema_version != SCHEMA_VERSION:
+        rows = conn.execute(select(identity).limit(2)).all()
+        if len(rows) != 1 or rows[0].id != 1:
             raise RuntimeError("資料庫版本不相容，請先離線檢查")
+        row = rows[0]
         if (row.chain, row.chain_id) != (chain, chain_id):
             raise RuntimeError("資料庫綁定的鏈與設定不符，請為不同環境使用獨立資料庫")
-        missing_tables = set(Base.metadata.tables) - existing
-        if missing_tables:
-            raise RuntimeError(f"資料庫缺表 {sorted(missing_tables)}，請先檢查備份及版本")
+        try:
+            check_schema_tables(existing, row.schema_version)
+        except ValueError as exc:
+            raise RuntimeError(f"資料庫{exc}") from None
+        if row.schema_version != SCHEMA_VERSION:
+            if not adopt:
+                raise RuntimeError("資料庫版本需升級，請先備份、核帳並執行 bind-environment")
+            _create_new_tables(conn, existing)
+            conn.execute(identity.update().where(identity.c.id == 1).values(schema_version=SCHEMA_VERSION))
         return row.recovery_key
 
     if existing:
         if not adopt:
             raise RuntimeError("舊資料庫尚未綁定環境，請先備份、核帳並執行 bind-environment")
         # 舊版核心表必須完整，避免把不相干或已損毀的檔案當作可升級的帳本。
-        if not existing.issuperset(PROJECT_REQUIRED_TABLES) or existing.intersection(BOUND_TABLES):
-            raise RuntimeError("來源不是完整的舊版帳本，請先檢查備份")
+        try:
+            check_schema_tables(existing, None)
+        except ValueError as exc:
+            raise RuntimeError(f"來源不是完整的舊版帳本：{exc}") from None
         for model in (ChainCursor, ChainTransfer, DepositOrder):
             if conn.execute(select(model.chain).where(model.chain != chain).limit(1)).first():
                 raise RuntimeError("帳本中有其他鏈的紀錄，禁止跨環境沿用")
@@ -90,7 +140,7 @@ def _check_schema(conn, chain: str, chain_id: int | None, adopt: bool) -> str:
             raise RuntimeError("舊版有未結清的儲值訂單，請先在原環境結清並重新備份")
     elif adopt:
         raise RuntimeError("找不到可升級的舊帳本")
-    Base.metadata.create_all(conn)
+    _create_new_tables(conn, existing)
     recovery_key = uuid4().hex
     conn.execute(identity.insert().values(id=1, chain=chain, chain_id=chain_id, schema_version=SCHEMA_VERSION,
                                           recovery_key=recovery_key))

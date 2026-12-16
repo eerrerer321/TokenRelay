@@ -228,6 +228,8 @@ def prepare_upstream_body(body: dict, model: ModelConfig) -> tuple[dict, int, bo
     images = check_messages(messages)
     if images and model.image_tokens <= 0:
         raise OpenAIError(400, "這個模型沒有開放圖片輸入", "images_not_supported")
+    if body.get("tools") and not model.tools:
+        raise OpenAIError(400, "這個模型是純聊天，不支援工具呼叫（tools），請改用其他模型", "tools_not_supported")
     check_tools(body.get("tools"))
 
     n = body.get("n")
@@ -266,7 +268,12 @@ def prepare_upstream_body(body: dict, model: ModelConfig) -> tuple[dict, int, bo
 
 def encode_upstream_body(body: dict) -> bytes:
     """在預扣之前就先編碼好：Python 讀得進來、卻無法轉送的值（例如 NaN）在這裡就擋掉，
-    不會發生「錢已經扣了，請求卻根本送不出去」。"""
+    不會發生「錢已經扣了，請求卻根本送不出去」。
+
+    所有格式送上游都經過這裡：順便拿掉使用者的識別碼（OpenAI 格式的 user），
+    上游只看得到站方，看不到 key 後面是哪位使用者。跟計費無關。
+    """
+    body = {k: v for k, v in body.items() if k != "user"}
     try:
         return json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     except (ValueError, RecursionError):  # RecursionError：超深的巢狀（parse_json_object 通常已先擋下）
@@ -574,7 +581,7 @@ class RelayJob:
                          cached_tokens=usage[2], cached_input_price_micro=self.model.cached_input_price_micro)
 
     def upstream_spend(self, usage: Usage | None) -> tuple[int | None, bool | None, int | None]:
-        """（上游收站方多少、是不是估的、用掉多少 opencode Go 方案額度）。只給收益試算，不影響收費。
+        """（上游收站方多少、是不是估的、用掉多少 opencode Go 方案額度）。用於收益和分潤，不影響收費。
 
         上游有回報 cost 就用回報值（opencode Go 額度內是 0，額度另外記）；沒有就用進價 × token 數或每張進價估算；
         進價沒填 → 不知道（None）。
@@ -944,6 +951,8 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
             state.sessionmaker, user_id=auth.user_id, api_key_id=auth.api_key_id,
             model=model.name, stream=stream, hold=hold, upstream=upstream.name,
             daily_limit=state.settings.daily_upstream_limit_micro, budget_reserve=budget_reserve,
+            referral_rate_bp=state.settings.referral_rate_bp,
+            referral_monthly_cap_micro=state.settings.referral_monthly_cap_micro,
         )
     except HoldRejected as exc:
         limiter.release(auth.user_id)

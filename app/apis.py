@@ -260,6 +260,8 @@ async def responses(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     images = check_response_input(body.get("input"))
     if images and model.image_tokens <= 0:
         raise OpenAIError(400, "這個模型沒有開放圖片輸入", "images_not_supported")
+    if body.get("tools") and not model.tools:
+        raise OpenAIError(400, "這個模型是純聊天，不支援工具呼叫（tools），請改用其他模型", "tools_not_supported")
     check_response_tools(body.get("tools"))
     check_dict(body.get("reasoning"), frozenset({"effort", "summary", "generate_summary"}), "reasoning")
     check_dict(body.get("text"), frozenset({"format", "verbosity"}), "text")
@@ -443,10 +445,14 @@ async def messages(request: Request, auth: KeyAuth = Depends(api_key_auth)):
         images += count
     if images and model.image_tokens <= 0:
         raise OpenAIError(400, "這個模型沒有開放圖片輸入", "images_not_supported")
+    if body.get("tools") and not model.tools:
+        raise OpenAIError(400, "這個模型是純聊天，不支援工具呼叫（tools），請改用其他模型", "tools_not_supported")
     if "tools" in body:
         body["tools"] = check_anthropic_tools(body["tools"])
     check_dict(body.get("thinking"), frozenset({"type", "budget_tokens", "display"}), "thinking")
     check_dict(body.get("metadata"), frozenset({"user_id"}), "metadata")
+    # metadata 只允許 user_id（使用者識別碼），檢查完整個拿掉，不讓上游看到 key 後面是誰
+    body.pop("metadata", None)
     check_dict(body.get("output_config"), OUTPUT_CONFIG_FIELDS, "output_config")
     stream = stream_flag(body)
     if body.get("max_tokens") is None:

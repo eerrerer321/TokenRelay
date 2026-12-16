@@ -45,12 +45,14 @@ def _clean(value: str) -> str:
     return value.strip()
 
 
-def set_values(text: str, section: str, values: dict[str, str]) -> str:
+def set_values(text: str, section: str, values: dict[str, str], *, create: bool = False) -> str:
     """改某個區段的幾個名稱；原本沒有這一行就加在區段最後。值給空字串 = 用預設值。"""
     lines = text.splitlines(keepends=True)
     newline = "\r\n" if "\r\n" in text else "\n"
     ranges = _sections(lines)
     if _normalize(section) not in ranges:
+        if create:
+            return add_section(text, section, values, after_kind=section)
         raise ConfigError(f"找不到區段 [{section}]")
     start, end = ranges[_normalize(section)]
     for key, value in values.items():

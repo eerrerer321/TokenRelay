@@ -11,42 +11,85 @@
 </head>
 <body>
 
-<nav class="navbar navbar-expand-md bg-body-tertiary border-bottom d-none" id="navbar">
-  <div class="container">
-    <a class="navbar-brand fw-semibold" href="#overview">AI 模型轉發站</a>
-    <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#nav-links"
-            aria-controls="nav-links" aria-expanded="false" aria-label="切換選單">
-      <span class="navbar-toggler-icon"></span>
-    </button>
-    <div class="collapse navbar-collapse" id="nav-links">
-      <ul class="navbar-nav me-auto">
-        <li class="nav-item"><a class="nav-link" href="#overview">總覽</a></li>
-        <li class="nav-item"><a class="nav-link" href="#deposit">儲值</a></li>
-        <li class="nav-item"><a class="nav-link" href="#keys">API Key</a></li>
-        <li class="nav-item"><a class="nav-link" href="#setup">工具設定</a></li>
-        <li class="nav-item"><a class="nav-link" href="#models">模型與價格</a></li>
-        <li class="nav-item"><a class="nav-link" href="#usage">用量紀錄</a></li>
-        <li class="nav-item"><a class="nav-link" href="#ledger">帳本</a></li>
-        <li class="nav-item"><a class="nav-link" href="#referral">邀請回饋</a></li>
+<nav class="navbar navbar-expand-lg site-nav d-none" id="navbar">
+  <div class="container flex-wrap">
+    <a class="navbar-brand" href="#overview">
+      <svg class="brand-mark" viewBox="0 0 34 34" aria-hidden="true">
+        <path d="M3 8h8l6 9M3 26h8l6-9M17 17h14" fill="none" stroke="#0a5cff" stroke-width="4"
+              stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M3 26h8l6-9" fill="none" stroke="#e6261f" stroke-width="4" stroke-linecap="round"
+              stroke-linejoin="round"/>
+        <path d="M17 17h14" fill="none" stroke="#00a05a" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="17" cy="17" r="5.5" fill="#fff" stroke="#0e1116" stroke-width="2"/>
+      </svg>
+      AI 模型轉發站
+    </a>
+    <div class="nav-meta d-flex align-items-center gap-2 gap-sm-3 ms-auto order-lg-2">
+      <span class="small d-none d-sm-inline" id="nav-email"></span>
+      <span class="badge text-bg-success fs-6" id="nav-balance"></span>
+      <button class="btn btn-outline-secondary btn-sm" type="button" id="logout-btn">登出</button>
+      <button class="navbar-toggler ms-1" type="button" data-bs-toggle="collapse" data-bs-target="#nav-links"
+              aria-controls="nav-links" aria-expanded="false" aria-label="切換選單">
+        <span class="navbar-toggler-icon"></span>
+      </button>
+    </div>
+    <div class="collapse navbar-collapse w-100 order-lg-3" id="nav-links">
+      <ul class="navbar-nav metro">
+        <li class="nav-item st-blue"><a class="nav-link" href="#overview">總覽</a></li>
+        <li class="nav-item st-green"><a class="nav-link" href="#deposit">儲值</a></li>
+        <li class="nav-item st-amber"><a class="nav-link" href="#keys">API Key</a></li>
+        <li class="nav-item st-red"><a class="nav-link" href="#setup">工具設定</a></li>
+        <li class="nav-item st-blue"><a class="nav-link" href="#models">模型與價格</a></li>
+        <li class="nav-item st-green"><a class="nav-link" href="#usage">用量紀錄</a></li>
+        <li class="nav-item st-amber"><a class="nav-link" href="#ledger">帳本</a></li>
+        <li class="nav-item st-red"><a class="nav-link" href="#referral">邀請回饋</a></li>
       </ul>
-      <div class="d-flex align-items-center gap-3">
-        <span class="small text-body-secondary" id="nav-email"></span>
-        <span class="badge text-bg-success fs-6" id="nav-balance"></span>
-        <button class="btn btn-outline-secondary btn-sm" type="button" id="logout-btn">登出</button>
-      </div>
     </div>
   </div>
 </nav>
 
-<main class="container py-4">
+<main class="container py-4 py-lg-5">
   <div id="alerts"></div>
 
   <!-- ============================================================ 登入／註冊 -->
   <section data-view="auth" class="d-none">
-    <div class="row justify-content-center">
-      <div class="col-sm-10 col-md-7 col-lg-5">
-        <h1 class="h3 text-center mb-4">AI 模型轉發站</h1>
-        <div class="card shadow-sm">
+    <div class="row g-4 justify-content-center auth-wrap">
+      <div class="col-lg-7">
+        <div class="route-panel">
+          <h1>AI 模型轉發站</h1>
+          <p>一把 <code class="text-white">sk-</code> key，從你的工具轉送到各家上游模型；按實際 token 用量，從 USDT／USDC 儲值餘額扣款。</p>
+          <svg class="route-map" viewBox="0 0 560 400" role="img"
+               aria-label="路線圖：Cherry Studio、Codex、Claude Code 經過轉發站，送到對話、程式、圖片與語音模型">
+            <path class="ln r" d="M60 90H170L280 200"/>
+            <path class="ln a" d="M60 200H280"/>
+            <path class="ln b" d="M60 310H170L280 200"/>
+            <path class="ln g" d="M280 200L390 90H500"/>
+            <path class="ln b" d="M280 200H500"/>
+            <path class="ln r" d="M280 200L390 310H500"/>
+            <path class="pulse" d="M60 90H170L280 200L390 90H500"/>
+            <path class="pulse" d="M60 200H500"/>
+            <path class="pulse" d="M60 310H170L280 200L390 310H500"/>
+            <circle class="stop r" cx="60" cy="90" r="10"/>
+            <circle class="stop a" cx="60" cy="200" r="10"/>
+            <circle class="stop b" cx="60" cy="310" r="10"/>
+            <circle class="stop g" cx="500" cy="90" r="10"/>
+            <circle class="stop b" cx="500" cy="200" r="10"/>
+            <circle class="stop r" cx="500" cy="310" r="10"/>
+            <circle class="hub-ring" cx="280" cy="200" r="52"/>
+            <circle class="hub" cx="280" cy="200" r="42"/>
+            <text class="hub-text" x="280" y="206" text-anchor="middle">轉發站</text>
+            <text x="44" y="64">Cherry Studio</text>
+            <text x="44" y="174">Codex</text>
+            <text x="44" y="284">Claude Code</text>
+            <text x="516" y="64" text-anchor="end">對話模型</text>
+            <text x="516" y="174" text-anchor="end">程式模型</text>
+            <text x="516" y="284" text-anchor="end">圖片・語音</text>
+          </svg>
+        </div>
+      </div>
+      <div class="col-sm-10 col-md-8 col-lg-5">
+        <div class="auth-title mb-3">登入或註冊</div>
+        <div class="card shadow-sm auth-card">
           <div class="card-header">
             <ul class="nav nav-tabs card-header-tabs" role="tablist">
               <li class="nav-item" role="presentation">
@@ -142,7 +185,7 @@
     <h1 class="h4 mb-3">總覽</h1>
     <div class="row g-3">
       <div class="col-md-4">
-        <div class="card h-100">
+        <div class="card h-100 fare">
           <div class="card-body">
             <div class="text-body-secondary small">目前餘額（美元）</div>
             <div class="display-6 fw-semibold" id="overview-balance">-</div>
@@ -154,7 +197,7 @@
         <div class="card h-100">
           <div class="card-body">
             <h2 class="h6">在 Cherry Studio 這類工具裡設定</h2>
-            <ol class="mb-0">
+            <ol class="mb-0 steps">
               <li>新增一個「OpenAI 相容」的服務商</li>
               <li class="mt-1">API 位址填：
                 <span class="d-inline-flex align-items-center gap-2">
@@ -298,7 +341,7 @@
       <div class="card-body">
         <h2 class="h5">Codex CLI</h2>
         <div class="alert alert-warning small d-none" id="setup-codex-unsupported">這個模型不支援 Codex（上游沒有 Responses 格式），請換一個模型。</div>
-        <ol>
+        <ol class="steps">
           <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.codex\config.toml</code>，macOS／Linux 是 <code>~/.codex/config.toml</code>。</li>
           <li class="mt-1">貼上下面這段。檔案裡原本就有 <code>model =</code> 這類開頭的設定的話，改成這裡的值；
             <code>[model_providers.relay]</code> 那段放在檔案最後。
@@ -323,7 +366,7 @@
       <div class="card-body">
         <h2 class="h5">Claude Code</h2>
         <div class="alert alert-warning small d-none" id="setup-claude-unsupported">這個模型不支援 Claude Code（上游沒有 Anthropic 格式），請換一個模型。</div>
-        <ol>
+        <ol class="steps">
           <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.claude\settings.json</code>，macOS／Linux 是 <code>~/.claude/settings.json</code>。</li>
           <li class="mt-1">貼上下面這段，把 <code>sk-你的key</code> 換成你的 key。檔案裡原本就有其他設定的話，只把 <code>"env"</code> 這一段合併進去。
             <div class="d-flex justify-content-end"><button class="btn btn-outline-secondary btn-sm py-0" type="button" data-copy-from="setup-claude">複製</button></div>

@@ -1,10 +1,392 @@
-/* 只放 Bootstrap 沒有的少量樣式 */
-#order-qr {
-  max-width: 220px;
-  image-rendering: pixelated;
+/* 視覺主題：「路線圖」——請求從你的工具出發，經過轉發站，送到上游模型。
+   每個分頁是一個車站，各有自己的路線色。只改外觀，Bootstrap 元件與 app.js 用的 class 都保留。
+   CSP 不允許外部字型，所以只用系統字型。 */
+
+:root {
+  --ink: #0e1116;
+  --muted: #5b6470;
+  --rule: #e4e7eb;
+  --soft: #f4f5f7;
+  --red: #e6261f;
+  --blue: #0a5cff;
+  --amber: #ffb400;
+  --green: #00a05a;
+  --line: var(--blue);
+
+  --bs-body-font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft JhengHei UI", "PingFang TC",
+    "Noto Sans TC", system-ui, sans-serif;
+  --bs-font-monospace: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", monospace;
+  --bs-body-color: var(--ink);
+  --bs-body-bg: #fff;
+  --bs-secondary-color: var(--muted);
+  --bs-border-color: var(--rule);
+  --bs-border-radius: 10px;
+  --bs-border-radius-sm: 8px;
+  --bs-border-radius-lg: 14px;
+  --bs-primary: var(--blue);
+  --bs-primary-rgb: 10, 92, 255;
+  --bs-success-rgb: 0, 160, 90;
+  --bs-danger-rgb: 230, 38, 31;
+  --bs-warning-rgb: 255, 180, 0;
+  --bs-link-color: var(--blue);
+  --bs-link-color-rgb: 10, 92, 255;
+  --bs-link-hover-color: #0047cc;
+  --bs-link-hover-color-rgb: 0, 71, 204;
+  --bs-code-color: #b3261e;
+  --bs-tertiary-bg: var(--soft);
+  --bs-focus-ring-color: rgba(10, 92, 255, 0.3);
 }
 
-td code,
-#api-base {
-  word-break: break-all;
+/* 每個車站（分頁）的路線色 */
+[data-view="overview"], [data-view="models"], .st-blue { --line: var(--blue); }
+[data-view="deposit"], [data-view="usage"], .st-green { --line: var(--green); }
+[data-view="keys"], [data-view="ledger"], .st-amber { --line: var(--amber); }
+[data-view="setup"], [data-view="referral"], .st-red { --line: var(--red); }
+
+body {
+  font-size: 16px;
+  line-height: 1.6;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
 }
+
+h1, h2, .h4, .h5, .h6 { font-weight: 700; letter-spacing: -0.01em; }
+
+/* ---------------------------------------------------------------- 頂部：品牌列＋路線導覽 */
+.site-nav {
+  background: var(--ink);
+  padding: 0;
+  --bs-navbar-color: #aab2bd;
+  --bs-navbar-hover-color: #fff;
+  --bs-navbar-active-color: #fff;
+  --bs-navbar-toggler-border-color: rgba(255, 255, 255, 0.25);
+  --bs-navbar-toggler-icon-bg: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3e%3cpath stroke='rgba%28255, 255, 255, 0.85%29' stroke-linecap='round' stroke-miterlimit='10' stroke-width='2' d='M4 7h22M4 15h22M4 23h22'/%3e%3c/svg%3e");
+}
+.site-nav .container { padding-top: 12px; }
+.site-nav .navbar-brand {
+  color: #fff;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.brand-mark { width: 34px; height: 34px; flex: none; }
+.nav-meta { color: #aab2bd; }
+.nav-meta #nav-email { color: #aab2bd !important; }
+#nav-balance {
+  font-family: var(--bs-font-monospace);
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 0.45em 0.9em;
+}
+#logout-btn {
+  --bs-btn-color: #dfe3e8;
+  --bs-btn-border-color: rgba(255, 255, 255, 0.3);
+  --bs-btn-hover-bg: #fff;
+  --bs-btn-hover-color: var(--ink);
+  --bs-btn-hover-border-color: #fff;
+  border-radius: 999px;
+}
+
+/* 路線：每個連結是一站，站點下方的線段用該站的路線色 */
+.metro { padding: 6px 0 0; }
+.metro .nav-link {
+  position: relative;
+  padding: 10px 0 0 34px !important;
+  min-height: 44px;
+  font-weight: 500;
+}
+.metro .nav-link::before {          /* 站點 */
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 14px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--ink);
+  border: 4px solid var(--line);
+  z-index: 1;
+  transition: transform 0.15s;
+}
+.metro .nav-link.active::before {
+  background: #fff;
+  transform: scale(1.3);
+}
+.metro .nav-link.active { font-weight: 700; }
+.metro .nav-item { position: relative; }
+.metro .nav-item::after {           /* 手機：直的路線 */
+  content: "";
+  position: absolute;
+  left: 12px;
+  top: 22px;
+  bottom: -22px;
+  width: 4px;
+  background: var(--line);
+}
+.metro .nav-item:last-child::after { display: none; }
+
+@media (min-width: 992px) {
+  .site-nav .container { padding-top: 14px; }
+  .metro { width: 100%; padding: 4px 0 14px; justify-content: space-between; }
+  .metro .nav-item { flex: 1 1 0; }
+  .metro .nav-link {
+    padding: 28px 8px 0 0 !important;
+    min-height: 0;
+    font-size: 0.95rem;
+    white-space: nowrap;
+  }
+  .metro .nav-link::before { left: 0; top: 4px; }
+  .metro .nav-item::after {         /* 桌機：橫的路線 */
+    left: 8px;
+    right: -8px;
+    top: 10px;
+    bottom: auto;
+    width: auto;
+    height: 4px;
+  }
+}
+
+/* ---------------------------------------------------------------- 各頁標題：路線徽章 */
+main section > h1 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: clamp(1.6rem, 3vw, 2.1rem);
+  line-height: 1.1;
+  margin-bottom: 1.25rem !important;
+}
+main section > h1::before {
+  content: "";
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 6px solid var(--line);
+}
+main section > h1 .small { font-size: 0.95rem; align-self: flex-end; }
+main section > h2.h6, #ref-details > h2.h6 { font-size: 1.05rem; margin-top: 2rem; }
+
+/* ---------------------------------------------------------------- 卡片、按鈕、表單 */
+.card {
+  border-color: var(--rule);
+  border-radius: 14px;
+  box-shadow: none;
+}
+.card.shadow-sm { box-shadow: 0 1px 2px rgba(14, 17, 22, 0.04), 0 8px 24px rgba(14, 17, 22, 0.06) !important; }
+.card-body { padding: 1.4rem; }
+
+.btn { font-weight: 600; min-height: 38px; }
+.btn-sm { min-height: 0; }
+.btn-primary {
+  --bs-btn-bg: var(--blue);
+  --bs-btn-border-color: var(--blue);
+  --bs-btn-hover-bg: #0047cc;
+  --bs-btn-hover-border-color: #0047cc;
+  --bs-btn-active-bg: #003aa8;
+  --bs-btn-active-border-color: #003aa8;
+  --bs-btn-disabled-bg: var(--blue);
+  --bs-btn-disabled-border-color: var(--blue);
+}
+.btn-outline-primary {
+  --bs-btn-color: var(--blue);
+  --bs-btn-border-color: var(--blue);
+  --bs-btn-hover-bg: var(--blue);
+  --bs-btn-hover-border-color: var(--blue);
+  --bs-btn-active-bg: var(--blue);
+  --bs-btn-active-border-color: var(--blue);
+}
+.btn-outline-secondary {
+  --bs-btn-color: var(--ink);
+  --bs-btn-border-color: #cfd4da;
+  --bs-btn-hover-bg: var(--ink);
+  --bs-btn-hover-border-color: var(--ink);
+  --bs-btn-hover-color: #fff;
+}
+
+.form-control, .form-select { font-size: 16px; border-color: #cfd4da; padding-block: 0.55rem; }
+.form-control:focus, .form-select:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(10, 92, 255, 0.18); }
+.form-label { font-weight: 600; font-size: 0.92rem; margin-bottom: 0.35rem; }
+.form-text { color: var(--muted); }
+
+.badge { font-weight: 600; border-radius: 999px; padding: 0.4em 0.75em; }
+.text-bg-warning { color: var(--ink) !important; }
+
+.alert { border-radius: 12px; border: 0; }
+.alert-info { background: #e8f0ff; color: #0b3a99; }
+.alert-warning { background: #fff4d6; color: #6b4b00; }
+.alert-danger { background: #fdeceb; color: #8f1712; }
+.alert-success { background: #e2f6ec; color: #00593a; }
+
+/* ---------------------------------------------------------------- 表格 */
+.table-responsive {
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  margin-bottom: 1rem;
+}
+.table { margin-bottom: 0; --bs-table-hover-bg: var(--soft); }
+.table > :not(caption) > * > * { padding: 0.65rem 0.85rem; border-bottom-color: var(--rule); }
+.table thead th {
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  border-bottom: 0;
+}
+.table tbody tr:last-child > * { border-bottom: 0; }
+.table tbody tr:hover > * { background: var(--soft); }
+.table td.text-end { font-variant-numeric: tabular-nums; }
+
+/* ---------------------------------------------------------------- 程式碼 */
+code { overflow-wrap: anywhere; }
+pre.bg-body-tertiary {
+  background: var(--ink) !important;
+  color: #e6e9ee;
+  border: 0 !important;
+  border-radius: 10px !important;
+  padding: 0.9rem 1rem !important;
+  font-size: 0.85rem;
+  overflow-x: auto;
+}
+td code, #api-base { overflow-wrap: anywhere; }
+
+/* ---------------------------------------------------------------- 登入：路線圖 */
+.auth-wrap { min-height: calc(100vh - 3rem); align-items: center; }
+.route-panel {
+  background: var(--ink);
+  color: #fff;
+  border-radius: 20px;
+  padding: clamp(22px, 4vw, 40px);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.route-panel h1 { font-size: clamp(2rem, 4vw, 3rem); line-height: 1.05; margin: 0; }
+.route-panel p { color: #aab2bd; margin: 0; max-width: 34em; }
+.route-map { width: 100%; height: auto; display: block; }
+.route-map .ln { fill: none; stroke-width: 10; stroke-linecap: round; stroke-linejoin: round; }
+.route-map .pulse { fill: none; stroke: #fff; stroke-width: 4; stroke-linecap: round; stroke-dasharray: 1 46;
+  animation: flow 2.4s linear infinite; opacity: 0.85; }
+.route-map .stop { fill: var(--ink); stroke-width: 5; }
+.route-map .hub { fill: #fff; stroke: var(--ink); stroke-width: 6; }
+.route-map .hub-ring { fill: none; stroke: #fff; stroke-width: 3; }
+.route-map text { fill: #c9ced6; font-size: 15px; font-weight: 600; font-family: var(--bs-body-font-family); }
+.route-map .hub-text { fill: var(--ink); font-size: 17px; font-weight: 800; }
+.route-map .r { stroke: var(--red); } .route-map .a { stroke: var(--amber); }
+.route-map .b { stroke: var(--blue); } .route-map .g { stroke: var(--green); }
+@keyframes flow { to { stroke-dashoffset: -47; } }
+@media (prefers-reduced-motion: reduce) {
+  .route-map .pulse { animation: none; display: none; }
+  .metro .nav-link::before { transition: none; }
+}
+.auth-title { font-size: 1.6rem; font-weight: 800; }
+.auth-card .card-header { background: transparent; border-bottom-color: var(--rule); padding-top: 0.75rem; }
+.auth-card .nav-tabs .nav-link { color: var(--muted); font-weight: 600; border: 0; border-bottom: 3px solid transparent; }
+.auth-card .nav-tabs .nav-link.active { color: var(--ink); border-bottom-color: var(--blue); background: transparent; }
+
+/* ---------------------------------------------------------------- 總覽：餘額卡＋設定步驟 */
+.fare {
+  background: var(--ink);
+  color: #fff;
+  border: 0;
+}
+.fare .text-body-secondary { color: #aab2bd !important; }
+.fare #overview-balance {
+  color: #5fe3a1;
+  font-family: var(--bs-font-monospace);
+  font-size: clamp(1.8rem, 3.2vw, 2.6rem);
+  line-height: 1.1;
+  white-space: nowrap;
+  margin-top: 0.25rem;
+}
+.fare .btn-primary { --bs-btn-bg: #fff; --bs-btn-color: var(--ink); --bs-btn-border-color: #fff;
+  --bs-btn-hover-bg: #5fe3a1; --bs-btn-hover-border-color: #5fe3a1; --bs-btn-hover-color: var(--ink); }
+
+/* 編號清單畫成路線上的站：圓圈編號＋直線相連 */
+ol.steps { list-style: none; padding-left: 0; counter-reset: s; }
+ol.steps > li {
+  position: relative;
+  counter-increment: s;
+  padding: 0 0 1rem 44px;
+  margin-top: 0 !important;
+}
+ol.steps > li::before {
+  content: counter(s);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 4px solid var(--line);
+  background: #fff;
+  font-size: 0.8rem;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  z-index: 1;
+}
+ol.steps > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 13px;
+  top: 28px;
+  bottom: 0;
+  width: 4px;
+  background: var(--line);
+}
+ol.steps > li:last-child { padding-bottom: 0; }
+
+/* ---------------------------------------------------------------- 儲值訂單 */
+#order-card { border: 2px solid var(--green) !important; }
+#order-qr { max-width: 220px; image-rendering: pixelated; }
+#order-amount { letter-spacing: 0.02em; }
+#order-empty {
+  border: 2px dashed var(--rule);
+  border-radius: 14px;
+  padding: 2.5rem 1.5rem;
+  text-align: center;
+}
+
+/* 邀請回饋的數字 */
+#ref-invited, #ref-earned { font-size: 2rem !important; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.modal-content { border: 0; border-radius: 16px; }
+
+/* ---------------------------------------------------------------- 站長後台（body.admin） */
+.site-nav .nav {               /* .nav 會自己設定連結色，要在這一層蓋掉 */
+  --bs-nav-link-color: #aab2bd;
+  --bs-nav-link-hover-color: #fff;
+}
+.metro .nav-link.active { color: #fff; }
+.admin-bar { padding: 12px 16px 0; }
+.admin .metro { padding-left: 4px; }
+.admin-note { color: #aab2bd; margin-left: auto; }
+.admin .metro .nav-link { background: none; border: 0; text-align: left; }
+.admin .metro .badge { margin-left: 4px; }
+@media (min-width: 992px) {          /* 後台沒有收合選單，直接套用橫的路線 */
+  .admin .metro { flex-wrap: nowrap; }
+}
+@media (max-width: 991.98px) {
+  .admin .metro { flex-direction: column; padding-bottom: 10px; }
+}
+
+.admin .card-header {
+  background: var(--soft);
+  font-weight: 600;
+  border-bottom-color: var(--rule);
+  border-radius: 14px 14px 0 0;
+}
+.admin .card-body > .fs-4 {
+  font-size: 1.9rem !important;
+  font-weight: 700;
+  line-height: 1.2;
+  margin: 0.2rem 0;
+  font-variant-numeric: tabular-nums;
+}
+.fare .card-body > .fs-4 { color: #5fe3a1; font-family: var(--bs-font-monospace); }
+.admin .card-body .table-responsive { margin-bottom: 0.75rem; }
+.admin .btn-group-sm > .btn { min-height: 0; }
+.admin dl dt { color: var(--muted); font-weight: 600; }
+.table .btn { white-space: nowrap; }

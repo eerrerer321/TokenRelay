@@ -89,7 +89,7 @@ async def test_web_files_cannot_reach_outside_static_dir(h):
 
 
 async def test_web_files_never_resolve_unc_paths(h, monkeypatch):
-    """CVE-2026-48818：Windows 上 StaticFiles 會對 \\\\主機\\share 呼叫 realpath，伺服器主動連 SMB 並送出 NTLM 雜湊。"""
+    """在任何 Windows 網路路徑解析之前拒絕要求，測試不發出 SMB 連線。"""
     import os
 
     seen, real = [], os.path.realpath

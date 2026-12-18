@@ -533,3 +533,59 @@ async def test_client_identity_fields_never_reach_upstream(h):
         sent = h.upstream.requests[-1]
         assert "user" not in sent["body"] and "metadata" not in sent["body"], path
         assert b"alice@example.com" not in sent["raw"], path
+
+
+async def test_external_tools_discover_call_and_revoke_key(h):
+    """站外工具用清單上的公開名稱呼叫三種格式，停用同一把 key 後原請求都應被擋下。"""
+    await h.add_model("public-chat")
+    session, key = await h.user_with_key(credit_micro=CREDIT)
+    bearer = auth(key)
+    anthropic = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    assert (await h.client.get("/api/models", headers=bearer)).status_code == 401
+    assert (await h.client.get("/v1/models", headers={"x-api-key": session})).status_code == 401
+
+    catalog = await h.client.get("/api/models", headers=auth(session))
+    assert catalog.status_code == 200
+    [row] = catalog.json()
+    assert row["kind"] == "chat" and row["tools"] and row["responses"] and row["messages"]
+    models = await h.client.get("/v1/models", headers=bearer)
+    assert models.status_code == 200
+    [model] = models.json()["data"]
+    name = model["id"]
+    assert name == row["name"] == "public-chat"
+    listing = await h.client.get("/v1/models", headers=anthropic)
+    assert listing.status_code == 200 and listing.json() == models.json()
+    for r in (catalog, models):
+        assert UPSTREAM_SECRET not in r.text and "http://upstream" not in r.text and "up-public-chat" not in r.text
+
+    responses = {"model": name, "input": "hi", "tools": [{"type": "function", "name": "f", "parameters": {}}]}
+    messages = claude_body(model=name, tools=[{"name": "f", "input_schema": {"type": "object"}}])
+    cases = [
+        ("/v1/chat/completions", bearer, {"model": name, "messages": messages["messages"]}, "choices"),
+        ("/v1/responses", bearer, responses, "output"),
+        ("/v1/messages", anthropic, messages, "content"),
+    ]
+    for path, headers, body, result_field in cases:
+        r = await h.client.post(path, headers=headers, json=body)
+        assert r.status_code == 200, (path, r.text)
+        assert r.json()[result_field], path
+        assert UPSTREAM_SECRET not in r.text
+        assert h.upstream.requests[-1]["body"]["model"] == f"up-{name}"
+    assert len(h.upstream.requests) == len(cases)
+
+    key_id = (await h.client.get("/api/keys", headers=auth(session))).json()[0]["id"]
+    assert (await h.client.delete(f"/api/keys/{key_id}", headers=auth(session))).status_code == 204
+    assert (await h.client.get("/v1/models", headers=anthropic)).status_code == 401
+    for path, headers, body, _ in cases:
+        r = await h.client.post(path, headers=headers, json=body)
+        assert r.status_code == 401, path
+    assert len(h.upstream.requests) == len(cases)
+
+
+async def test_external_tools_hide_upstream_key_in_errors(h):
+    key = await setup_user(h)
+    h.upstream.mode = "error400"  # 假上游會把站方金鑰夾在錯誤訊息中
+    for path, body in [("/v1/responses", {"model": "gpt-test", "input": "hi"}), ("/v1/messages", claude_body())]:
+        r = await post(h, path, key, body)
+        assert r.status_code == 400 and UPSTREAM_SECRET not in r.text, path
+    assert len(h.upstream.requests) == 2

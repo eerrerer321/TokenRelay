@@ -362,6 +362,7 @@ async function loadModels() {
 // ---------------------------------------------------------------- 工具設定（Codex、Claude Code）
 
 let setupModels = [];
+let setupRequest = 0;
 
 function codexConfig(model) {
   // TOML 的字串跟 JSON 字串寫法相容，直接用 JSON.stringify 處理引號
@@ -382,7 +383,6 @@ function claudeConfig(model) {
   return JSON.stringify({
     env: {
       ANTHROPIC_BASE_URL: location.origin, // Claude Code 會自己接 /v1/messages
-      ANTHROPIC_AUTH_TOKEN: "sk-你的key",
       ANTHROPIC_MODEL: model,
       ANTHROPIC_DEFAULT_OPUS_MODEL: model,
       ANTHROPIC_DEFAULT_SONNET_MODEL: model,
@@ -396,35 +396,73 @@ function claudeConfig(model) {
   }, null, 2);
 }
 
-function renderSetup() {
-  const model = setupModels.find((m) => m.name === $("setup-model").value);
-  const name = model ? model.name : "模型名稱";
-  const tools = model ? [model.responses && "Codex", model.messages && "Claude Code"].filter(Boolean) : [];
-  $("setup-model-note").textContent = model
-    ? (tools.length ? `可以用在：${tools.join("、")}、其他 OpenAI 相容工具` : "只能用在其他 OpenAI 相容工具")
-    : "站長還沒開放對話模型";
-  $("setup-codex").textContent = codexConfig(name);
-  $("setup-claude").textContent = claudeConfig(name);
-  $("setup-codex-unsupported").classList.toggle("d-none", !model || model.responses);
-  $("setup-claude-unsupported").classList.toggle("d-none", !model || model.messages);
-  $("setup-base").textContent = location.origin + "/v1";
-  $("setup-model-name").textContent = name;
+function renderSetup(status = "") {
+  const select = $("setup-model");
+  const local = location.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const safeOrigin = location.protocol === "https:" || local;
+  const model = safeOrigin && setupModels.find((m) => m.name === select.value);
+  const codex = model?.tools && model.responses;
+  const claude = model?.tools && model.messages;
+  const formats = ["Chat Completions", codex && "Codex CLI", claude && "Claude Code"];
+  select.disabled = !safeOrigin || !setupModels.length;
+  if (!status && !safeOrigin) status = "此連線未加密。請改用本站 HTTPS 網址或本機回送位址，再設定金鑰。";
+  $("setup-model-note").textContent = status || (!model ? "目前沒有可用的對話模型。"
+    : model.tools ? `可用範例：${formats.filter(Boolean).join("、")}` : "純聊天，請關閉代理模式與工具呼叫。");
+  $("setup-examples").classList.toggle("d-none", !model);
+  $("setup-base").textContent = model ? location.origin + "/v1" : "";
+  $("setup-model-name").textContent = model?.name || "";
+  const checkUrl = location.origin.replaceAll("'", "''") + "/v1/models";
+  $("setup-check").textContent = model
+    ? `Invoke-RestMethod -Method Get -Uri '${checkUrl}' -NoProxy -MaximumRedirection 0${local ? " -AllowUnencryptedAuthentication" : ""} -Authentication Bearer -Token (Read-Host '本站 API Key' -AsSecureString)`
+    : "";
+  $("setup-chat").textContent = model ? JSON.stringify({
+    model: model.name, messages: [{ role: "user", content: "你好" }], max_tokens: 16,
+  }, null, 2) : "";
+  $("setup-codex").textContent = codex ? codexConfig(model.name) : "";
+  $("setup-claude").textContent = claude ? claudeConfig(model.name) : "";
+  for (const [id, supported, format] of [["codex", codex, "Responses"], ["claude", claude, "Messages"]]) {
+    $("setup-" + id + "-steps").classList.toggle("d-none", !supported);
+    const warning = $("setup-" + id + "-unsupported");
+    warning.classList.toggle("d-none", !model || !!supported);
+    warning.textContent = model?.tools ? `此模型未開放 ${format} 格式，請換一個模型。` : "此工具需要工具呼叫，純聊天模型不支援。";
+  }
+  for (const button of $("setup-examples").querySelectorAll("[data-copy-from]")) {
+    button.disabled = !$(button.dataset.copyFrom).textContent;
+  }
 }
 
 async function loadSetup() {
-  // Codex、Claude Code 一定會用工具，純聊天的模型不列出
-  setupModels = (await api("/api/models")).filter((m) => m.kind === "chat" && m.tools);
+  const request = ++setupRequest;
   const select = $("setup-model");
   const previous = select.value;
+  setupModels = [];
+  select.replaceChildren();
+  renderSetup("正在載入模型清單…");
+  try {
+    const rows = await api("/api/models");
+    if (request !== setupRequest) return;
+    setupModels = rows.filter((m) => m.kind === "chat" && typeof m.name === "string" && m.name.trim());
+  } catch (err) {
+    if (request !== setupRequest) return;
+    renderSetup("模型清單載入失敗，請重新整理後再試。");
+    throw err;
+  }
   select.replaceChildren(...setupModels.map((m) => el("option", { value: m.name }, m.name)));
   // 預設選第一個兩種工具都能用的模型
-  const preferred = setupModels.find((m) => m.name === previous) || setupModels.find((m) => m.responses && m.messages)
+  const preferred = setupModels.find((m) => m.name === previous) || setupModels.find((m) => m.tools && m.responses && m.messages)
     || setupModels[0];
   if (preferred) select.value = preferred.name;
   renderSetup();
 }
 
-$("setup-model").addEventListener("change", renderSetup);
+$("setup-model").addEventListener("change", () => renderSetup());
+// 路由會先等帳號資料回來才呼叫 loadSetup，這段期間也不能露出上次的範例。
+window.addEventListener("hashchange", () => {
+  if (location.hash !== "#setup") return;
+  setupRequest++;
+  setupModels = [];
+  renderSetup("等待載入模型清單，若連線失敗請重新整理。");
+});
 
 // ---------------------------------------------------------------- 用量紀錄、帳本
 

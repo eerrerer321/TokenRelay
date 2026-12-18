@@ -72,16 +72,31 @@ python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
 2. 登入後到「API Key」頁建立一把 `sk-` 開頭的 key（只會顯示這一次）
 3. 網頁上還有：儲值（含收款 QR code）、模型與價格、用量紀錄、帳本、邀請回饋。登入「邀請回饋」可複製個人碼、查看邀請人數及最近 100 筆回饋。新朋友註冊時填入，之後不能改綁；站長碼不歸屬任何人。
 
-開發者用的 API 測試頁在 http://127.0.0.1:8000/docs 。
+建議到「帳號安全」開啟兩步驟驗證（2FA）。確認密碼後，用驗證 App 掃描 QR code，輸入 6 位數驗證碼完成設定。將只顯示一次的 10 組備用碼分開離線保存，每組限用一次。開啟後，登入與重設密碼都需要驗證碼或備用碼。API 請求仍只憑金鑰驗證，金鑰外洩請立即停用並重建。
 
-**5. 先給自己測試額度**（不用真的儲值）
+設定 QR code 只在產生它的那次登入有效，請於 5 分鐘內確認。開啟或關閉 2FA 會登出其他裝置，站長代為解除會登出所有裝置。變更前收到的密碼重設連結都會失效。
+
+**5. 先測試連線（不扣款）**
+
+本站已關閉 `/docs`、`/redoc` 與 `/openapi.json`。在自己的電腦用 PowerShell 7 執行下列本機測試，等提示出現才輸入本站金鑰，避免金鑰留在指令歷史。不要把金鑰貼到第三方測試服務。
+
+```powershell
+Invoke-RestMethod -Method Get -Uri 'http://127.0.0.1:8000/v1/models' -NoProxy -MaximumRedirection 0 -AllowUnencryptedAuthentication -Authentication Bearer -Token (Read-Host '本站 API Key' -AsSecureString)
+```
+
+`-AllowUnencryptedAuthentication` 僅供本機回送位址使用。遠端請登入可信任的 HTTPS 站台，從「工具設定」複製該站指令並核對網域。指令不跟隨重新導向。回傳 `object` 為 `list` 表示本站接受金鑰，`data` 列出開放的模型（可為空）。這個查詢不呼叫上游，無法驗證推論、工具呼叫或餘額。401 請檢查金鑰，404 請檢查路徑。
+
+**6. 測試付費請求前，站長可在本機開發站給自己測試額度**（不用真的儲值）
 
 ```powershell
 python -m app.cli credit --email 你的email --usd 5 --note 測試 --operation-id trial-credit-001
 ```
 
-**6. 在工具裡設定**：API 位址填 `http://127.0.0.1:8000/v1`，key 填 `sk-...`。
-（有些工具會自己補 `/v1`，那就只填 `http://127.0.0.1:8000`。）
+**7. 在工具裡設定**
+
+登入「工具設定」，選擇本站列出的對話模型。OpenAI 相容工具的 Base URL 與 Codex CLI 的 `base_url` 通常填 `https://你的站台/v1`（本機為 `http://127.0.0.1:8000/v1`）。會自行補 `/v1` 的工具及 Claude Code 的 `ANTHROPIC_BASE_URL` 填站台根網址，確認最後的請求路徑只有一個 `/v1`。請使用本站發的金鑰，僅在可信任的本機工具中設定，確認目的地為本站。
+
+「工具設定」依登入後的 `/api/models` 選擇範例。所有 `kind=chat` 模型都有 Chat Completions 的 JSON 請求範例。純聊天模型（`tools=false`）請關閉代理模式，不送 `tools`。Codex CLI 範例需要 `tools` 和 `responses` 都為真，Claude Code 範例需要 `tools` 和 `messages` 都為真。請勿僅憑 `/v1/models` 中出現模型名稱就推斷工具相容性。
 
 ## 其他 API：Claude Code、Codex CLI、embeddings、圖片、語音
 
@@ -96,8 +111,11 @@ python -m app.cli credit --email 你的email --usd 5 --note 測試 --operation-i
 
 站方不做格式轉換：上游原生支援哪種格式，才開放那種 API。語音轉文字（`/v1/audio/transcriptions`）**還沒做**。
 
-客戶登入網站後，「工具設定」頁有填好網址和模型、可以直接複製的 Codex 與 Claude Code 設定，下面是同樣的內容與站方的處理方式。
-2026-12-09 用 Codex CLI 0.174 和 Claude Code 2.1.337 實際連本機測試站確認過：請求都能通過站方檢查、送到上游（上游回應的部分要等接上真的上游再測）。
+請求的 `model` 使用本站 `/v1/models` 列出的名稱。一般及串流回應中的 `model` 保留上游原值，可能與本站名稱不同。後續請求請沿用本站名稱。
+
+以下網址、模型名均為占位範例，請以「工具設定」產生的內容為準。透過本機密鑰管理工具提供環境變數，避免把金鑰寫進專案或指令。命令列工具可能讀寫檔案、執行指令並傳送專案內容，請先檢查權限。
+
+2026-12-09 的本機測試僅確認 Codex CLI 0.174、Claude Code 2.1.337 當時送出的請求能通過站方檢查並進入轉發流程。實際上游回應、完整工具操作及其他版本的相容性仍須分別驗證。
 
 **Claude Code**：`~/.claude/settings.json`（Windows：`%USERPROFILE%\.claude\settings.json`）加上 `env`：
 
@@ -105,28 +123,27 @@ python -m app.cli credit --email 你的email --usd 5 --note 測試 --operation-i
 {
   "env": {
     "ANTHROPIC_BASE_URL": "https://relay.example.com",
-    "ANTHROPIC_AUTH_TOKEN": "sk-你的key",
-    "ANTHROPIC_MODEL": "deepseek-chat",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-chat",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-chat",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-chat",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-chat",
+    "ANTHROPIC_MODEL": "YOUR_MESSAGES_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "YOUR_MESSAGES_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "YOUR_MESSAGES_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "YOUR_MESSAGES_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "YOUR_MESSAGES_MODEL",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     "ENABLE_TOOL_SEARCH": "false"
   }
 }
 ```
 
-- Claude Code 會自己在後面接 `/v1/messages`，所以網址**不要**加 `/v1`。`ANTHROPIC_AUTH_TOKEN` 送 `Authorization: Bearer`，不會像 `ANTHROPIC_API_KEY` 那樣第一次執行要先確認。
+- Claude Code 會自己在後面接 `/v1/messages`，所以網址**不要**加 `/v1`。核對網址後，以環境變數 `ANTHROPIC_AUTH_TOKEN` 提供本站金鑰（Bearer 驗證）。
 - 背景小任務、子代理會用 haiku／sonnet 等別名，全部指到站方有開放的模型，不然那些請求會收到「模型不存在」。
-- `ENABLE_TOOL_SEARCH=false`：Claude Code 的「工具搜尋」會在工具定義加 `defer_loading`，站方不放行；被拒三次後它才改送完整工具清單。關掉就一開始送完整清單。
+- 設定 `ENABLE_TOOL_SEARCH=false` 可避免工具搜尋加入本站不支援的 `defer_loading`。
 - `cache_control`、`context_management`、`service_tier: "auto"` 會被站方拿掉（前者避免上游收「寫入快取」的較高費用，後者要 beta 標頭才能用）；`anthropic-beta` 標頭不轉送；上游代執行的工具（web search、code execution）、PDF 文件、`speed: "fast"`（兩倍價）會被拒絕，所以 Claude Code 內建的 WebSearch 不能用。
-- 站方沒有 `/v1/messages/count_tokens`，Claude Code 打到時會收到 404（不收費），它會改用字數估算。
+- 站方沒有 `/v1/messages/count_tokens`，請求會收到 404（不收費），後續行為取決於工具版本。
 
 **Codex CLI**：`~/.codex/config.toml`（Windows：`%USERPROFILE%\.codex\config.toml`），key 放在環境變數 `RELAY_API_KEY`：
 
 ```toml
-model = "deepseek-chat"
+model = "YOUR_RESPONSES_MODEL"
 model_provider = "relay"
 web_search = "disabled"
 
@@ -206,6 +223,8 @@ python -m app.cli --help
 ```
 
 ## 測試
+
+`node --check app/static/app.js` 檢查 JavaScript 語法。下列 pytest 測試涵蓋站內 API、模擬上游與靜態檔案檢查。瀏覽器實際複製、不同版本的用戶端與真實上游推論需另行驗證。
 
 ```powershell
 python -m pytest

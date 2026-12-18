@@ -14,8 +14,10 @@ from sqlalchemy import create_engine
 
 import app.cli as cli_mod
 import app.models  # noqa: F401
+from app import accounts, totp
 from app.backup import PROJECT_REQUIRED_TABLES, backup_postgres, backup_sqlite
-from app.db import Base
+from app.db import Base, make_engine, make_sessionmaker
+from app.security import sha256_hex
 
 
 def make_db(path: Path, rows: list[int]) -> None:
@@ -71,6 +73,40 @@ def test_sqlite_backup_before_or_after_upgrade(tmp_path, version):
         if version is not None:
             assert conn.execute("SELECT schema_version FROM database_identity").fetchall() == [(version,)]
     conn.close()
+
+
+async def test_sqlite_backup_preserves_used_second_factors(tmp_path, monkeypatch):
+    db = tmp_path / "source.db"
+    make_project_db(db, version=4)
+    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # RFC 6238 的測試密鑰
+    used, unused = totp.new_recovery_codes()[:2]
+    stamp = "2026-01-01 00:00:00"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO user_totp (user_id, secret, enabled_at, last_step, created_at) VALUES (1, ?, ?, 100, ?)",
+            (secret, stamp, stamp),
+        )
+        conn.executemany(
+            "INSERT INTO totp_recovery_codes (user_id, code_hash, used_at) VALUES (1, ?, ?)",
+            [(sha256_hex(totp.normalize_code(code)), when) for code, when in [(used, stamp), (unused, None)]],
+        )
+    conn.close()
+    backup = backup_sqlite(f"sqlite:///{db.as_posix()}", tmp_path / "out", keep=1,
+                           required_tables=PROJECT_REQUIRED_TABLES)
+    restored = tmp_path / "restored.db"
+    shutil.copyfile(backup, restored)
+    engine = make_engine(f"sqlite+aiosqlite:///{restored.as_posix()}")
+    monkeypatch.setattr(totp, "current_step", lambda now=None: 100)
+    try:
+        async with make_sessionmaker(engine).begin() as session:
+            assert await accounts.totp_enabled(session, 1)
+            assert not await accounts.consume_second_factor(session, 1, totp.code_at(secret, 100))
+            assert not await accounts.consume_second_factor(session, 1, used)
+            assert await accounts.consume_second_factor(session, 1, unused)
+            assert not await accounts.consume_second_factor(session, 1, unused)
+            assert await accounts.consume_second_factor(session, 1, totp.code_at(secret, 101))
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("version, damage, message", [

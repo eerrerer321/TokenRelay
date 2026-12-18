@@ -21,7 +21,8 @@ WEB_SECURITY_HEADERS = {
         "style-src 'self' https://cdn.jsdelivr.net; "
         "img-src 'self' data:; "
         "connect-src 'self'; "
-        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        # 表單都由 JS 透過 fetch 送出。腳本載入失敗時，不讓預設 GET 把密碼送進網址和存取紀錄。
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     ),
     "X-Content-Type-Options": "nosniff",  # 不讓瀏覽器猜檔案類型（避免把上傳的文字當程式執行）
     "X-Frame-Options": "DENY",  # 不准被別的網站用 iframe 嵌入（防點擊劫持）

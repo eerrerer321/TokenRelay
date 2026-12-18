@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
+<p id="load-status" class="container py-3" role="status">網頁載入中。若長時間沒有顯示，請確認網路及 JavaScript 已啟用，再重新整理。</p>
 
 <nav class="navbar navbar-expand-lg site-nav d-none" id="navbar">
   <div class="container flex-wrap">
@@ -149,7 +150,7 @@
               <label class="form-label" for="mfa-code">驗證碼</label>
               <input class="form-control font-monospace" id="mfa-code" name="code" autocomplete="one-time-code"
                      required maxlength="32">
-              <div class="form-text">輸入驗證 App（例如 Google Authenticator）上目前的 6 位數。手機不在身邊時，可以輸入一組備用碼。</div>
+              <div class="form-text">請在 5 分鐘內輸入驗證 App 上的 6 位數或一組備用碼。剛用過的動態碼不能再用，請等下一組。備用碼驗證成功後即作廢，即使中途改用其他帳號也一樣。</div>
             </div>
             <button class="btn btn-primary w-100" type="submit">登入</button>
             <div class="text-center mt-2">
@@ -453,8 +454,9 @@
       「embeddings」只收輸入（/v1/embeddings）。
     </p>
     <p class="small text-body-secondary">
-      「工具呼叫」標示「純聊天」的模型只能一問一答，不能讓 Codex、Claude Code、Cline 這類 agent 讀檔、執行指令；
-      請求帶工具（tools）會直接被拒絕，不收費。要當 agent 用請選「可以」的模型。
+      「純聊天」模型不接受工具呼叫（tools），帶工具的請求會被拒絕，不收費。
+      「可以」代表支援工具呼叫。Codex CLI 還需要 Responses 格式，Claude Code 還需要 Messages 格式。
+      請到<a href="#setup">工具設定</a>選取模型，確認可用的範例。
     </p>
   </section>
 
@@ -529,7 +531,7 @@
     <div class="card mb-3"><div class="card-body">
       <h2 class="h5">兩步驟驗證</h2>
       <p class="mb-2">開啟後，登入時除了密碼，還要輸入手機驗證 App（Google Authenticator、Microsoft Authenticator 等，免費）上每 30 秒更換的 6 位數。
-        密碼外洩時，別人也登不進來。要不要開由你決定。</p>
+        開啟或關閉時會登出其他裝置，舊的密碼重設連結也會失效。已建立的 API Key 仍可用，若有外洩請另行停用。</p>
       <p class="mb-0">目前狀態：<span id="totp-status">-</span></p>
     </div></div>
 
@@ -548,6 +550,7 @@
       </div></form>
       <form class="card mb-3 d-none" id="totp-enable-form"><div class="card-body">
         <h2 class="h6">步驟 2：用驗證 App 掃描</h2>
+        <p class="small">請在本頁於 5 分鐘內完成設定。QR code 和設定金鑰都能用來產生驗證碼，請勿提供給任何人。</p>
         <img id="totp-qr" class="d-block mb-2 border rounded bg-white p-2" alt="兩步驟驗證 QR code" width="220" height="220">
         <label class="small text-body-secondary" for="totp-secret">無法掃描時，在 App 裡選「輸入設定金鑰」，貼上這串：</label>
         <div class="input-group mb-3">
@@ -562,6 +565,7 @@
                    autocomplete="one-time-code" required maxlength="6" pattern="[0-9]{6}">
           </div>
           <div class="col-auto"><button class="btn btn-primary" type="submit">開啟兩步驟驗證</button></div>
+          <div class="col-auto"><button class="btn btn-link" id="totp-restart" type="button">重新設定</button></div>
         </div>
       </div></form>
     </div>

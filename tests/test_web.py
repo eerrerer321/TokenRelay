@@ -17,6 +17,7 @@ async def test_index_is_served_with_security_headers(h):
     assert "text/html" in r.headers["content-type"]
     csp = r.headers["content-security-policy"]
     assert "default-src 'none'" in csp
+    assert "form-action 'none'" in csp
     assert "'unsafe-inline'" not in csp  # 允許 inline script 的話，CSP 擋 XSS 的效果就沒了
     assert r.headers["x-frame-options"] == "DENY"
     assert r.headers["x-content-type-options"] == "nosniff"

@@ -422,7 +422,7 @@ async function loadUsers() {
 
 /** 使用者手機遺失、備用碼也用完時，幫他解除兩步驟驗證。按之前請先用其他管道確認是本人。 */
 function disableTotp(user) {
-  if (!confirm(`確定要解除 ${user.email} 的兩步驟驗證？\n請先用其他管道確認是本人：解除後只要密碼就能登入。`)) return;
+  if (!confirm(`確定要解除 ${user.email} 的兩步驟驗證？\n請先用其他管道確認是本人。解除後只要密碼就能登入，所有網頁登入與舊重設連結都會失效，API Key 仍可用。`)) return;
   guarded(async () => {
     await api(`/admin/api/users/${user.id}/disable-2fa`, { method: "POST" });
     showAlert(`已解除 ${user.email} 的兩步驟驗證`, "success");

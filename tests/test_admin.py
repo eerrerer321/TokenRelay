@@ -89,6 +89,7 @@ async def test_admin_page_is_served_locally_with_security_headers(ah):
     r = await ah.client.get("/admin")
     assert r.status_code == 200 and "text/html" in r.headers["content-type"]
     assert "default-src 'none'" in r.headers["content-security-policy"]
+    assert "form-action 'none'" in r.headers["content-security-policy"]
     assert (await ah.client.get("/admin/api/users")).headers["cache-control"] == "no-store"
     assert (await ah.client.get("/admin/admin.js")).status_code == 200
     assert (await ah.client.get("/admin/..%2fconfig.py")).status_code == 404

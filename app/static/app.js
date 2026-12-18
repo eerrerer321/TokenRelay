@@ -31,7 +31,9 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+let memoryToken;
 function getToken() {
+  if (memoryToken !== undefined) return memoryToken;
   try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; }
 }
 
@@ -39,7 +41,10 @@ function setToken(token) {
   try {
     if (token) sessionStorage.setItem(TOKEN_KEY, token);
     else sessionStorage.removeItem(TOKEN_KEY);
-  } catch { /* 瀏覽器禁止儲存時，重新整理就要重新登入 */ }
+    memoryToken = undefined;
+  } catch {
+    memoryToken = token; // 瀏覽器禁止儲存時只保留到頁面關閉或重新整理
+  }
 }
 
 /** API 回傳的時間是 UTC（結尾 Z），這裡轉成瀏覽器所在時區顯示。 */
@@ -76,6 +81,10 @@ async function api(path, { method = "GET", body, auth = true } = {}) {
     throw new ApiError("連不到伺服器，請確認網路", 0);
   }
   const data = resp.status === 204 ? null : await resp.json().catch(() => null);
+  // 登出或換人後，即使舊請求成功，也不能把舊帳號的資料寫回畫面。
+  if (sentToken && (getToken() !== sentToken || resetToken())) {
+    throw new ApiError("登入狀態已變更", resp.status, { sessionExpired: true });
+  }
   if (!resp.ok) {
     if (resp.status === 401 && sentToken) {
       // 登入過期：只在目前仍是同一組 token 時才清掉回登入頁，避免遲到的舊請求覆蓋剛登入的新狀態
@@ -111,6 +120,13 @@ async function guarded(fn) {
     if (err instanceof ApiError && err.sessionExpired) return;
     showAlert(err.message || String(err));
   }
+}
+
+function submitOnce(form, fn) {
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  button.disabled = true;
+  guarded(fn).finally(() => { button.disabled = false; });
 }
 
 function badge(text, color) {
@@ -202,6 +218,7 @@ let mfaToken = null;
 
 function showMfa(token) {
   mfaToken = token;
+  $("mfa-form").reset();
   $("auth-card").classList.toggle("d-none", Boolean(token));
   $("mfa-card").classList.toggle("d-none", !token);
   $("forgot-card").classList.add("d-none");
@@ -209,27 +226,32 @@ function showMfa(token) {
 }
 
 function finishLogin(token) {
+  if (!token) throw new Error("登入回應不完整，請重新登入");
+  $("tab-login").reset();
+  $("tab-register").reset();
+  $("forgot-form").reset();
+  $("forgot-card").classList.add("d-none");
   setToken(token);
   clearAlerts();
   if (!location.hash || location.hash === "#") location.hash = "#overview";
-  route();
+  else route();
 }
 
 $("tab-login").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
-  guarded(async () => {
+  submitOnce(form, async () => {
     const data = await api("/api/login", {
       method: "POST",
       body: { email: form.email.value, password: form.password.value },
       auth: false,
     });
     form.password.value = "";
+    if (resetToken() || getToken() || !form.classList.contains("active")) return;
     if (data.mfa_required) {
       showMfa(data.mfa_token);
       return;
     }
-    form.reset();
     finishLogin(data.token);
   });
 });
@@ -237,40 +259,54 @@ $("tab-login").addEventListener("submit", (event) => {
 $("mfa-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
-  guarded(async () => {
+  const challenge = mfaToken;
+  if (!challenge) return;
+  submitOnce(form, async () => {
     let data;
     try {
       data = await api("/api/login/2fa", {
         method: "POST",
-        body: { mfa_token: mfaToken, code: form.code.value },
+        body: { mfa_token: challenge, code: form.code.value },
         auth: false,
       });
     } catch (err) {
-      if (err.status === 401) showMfa(null); // 逾時或猜錯太多次：回到輸入密碼
+      if (mfaToken !== challenge) return;
+      if (err.status === 401 || err.status === 429) showMfa(null);
       throw err;
     } finally {
-      form.reset();
+      if (mfaToken === challenge) form.reset();
     }
+    if (mfaToken !== challenge) return;
     showMfa(null);
-    $("tab-login").reset();
     finishLogin(data.token);
   });
 });
 
 $("mfa-cancel").addEventListener("click", () => {
-  $("mfa-form").reset();
   showMfa(null);
+  $("tab-login").reset();
+  clearAlerts();
+  $("login-email").focus();
 });
+
+for (const id of ["tab-login", "tab-register"]) {
+  const form = $(id);
+  document.querySelector(`[data-bs-target="#${id}"]`).addEventListener("hide.bs.tab", () => {
+    form.password.value = "";
+    $("forgot-card").classList.add("d-none");
+  });
+}
 
 $("tab-register").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
-  guarded(async () => {
+  submitOnce(form, async () => {
     await api("/api/register", {
       method: "POST",
       body: { email: form.email.value, password: form.password.value, invite_code: form.invite_code.value },
       auth: false,
     });
+    if (resetToken() || getToken() || !form.classList.contains("active")) return;
     $("login-email").value = form.email.value;
     form.reset();
     bootstrap.Tab.getOrCreateInstance(document.querySelector('[data-bs-target="#tab-login"]')).show();
@@ -286,8 +322,9 @@ $("forgot-toggle").addEventListener("click", () => {
 $("forgot-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
-  guarded(async () => {
+  submitOnce(form, async () => {
     await api("/api/password-forgot", { method: "POST", body: { email: form.email.value }, auth: false });
+    if (resetToken() || getToken()) return;
     form.reset();
     $("forgot-card").classList.add("d-none");
     clearAlerts();
@@ -298,11 +335,14 @@ $("forgot-form").addEventListener("submit", (event) => {
 });
 
 $("logout-btn").addEventListener("click", () => {
+  const token = getToken();
   guarded(async () => {
     try { await api("/api/logout", { method: "POST" }); } finally {
-      setToken(null);
-      location.hash = "";
-      route();
+      if (token === getToken()) {
+        setToken(null);
+        history.replaceState(null, "", location.pathname);
+        route();
+      }
     }
   });
 });
@@ -564,7 +604,7 @@ function revokeKey(key) {
 $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
-  guarded(async () => {
+  submitOnce(form, async () => {
     const data = await api("/api/keys", { method: "POST", body: { name: form.name.value.trim() || "default" } });
     form.reset();
     $("new-key-value").value = data.key;
@@ -698,8 +738,15 @@ $("deposit-form").addEventListener("submit", (event) => {
 
 // ---------------------------------------------------------------- 帳號安全（兩步驟驗證）
 
+let viewVersion = 0;
+let setupTimer;
+
 function clearTotpSetup() {
   // 密鑰只在設定當下顯示；離開或完成後從頁面清掉
+  clearTimeout(setupTimer);
+  $("totp-setup-form").reset();
+  $("totp-enable-form").reset();
+  $("totp-disable-form").reset();
   $("totp-secret").value = "";
   $("totp-qr").removeAttribute("src");
   $("totp-enable-form").classList.add("d-none");
@@ -707,7 +754,9 @@ function clearTotpSetup() {
 }
 
 async function loadSecurity() {
+  const view = viewVersion;
   const data = await api("/api/2fa");
+  if (view !== viewVersion) return;
   $("totp-status").replaceChildren(
     data.enabled ? badge("已開啟", "success") : badge("未開啟", "secondary"),
     data.enabled ? ` 剩 ${data.recovery_codes_left} 組備用碼` : "",
@@ -717,26 +766,41 @@ async function loadSecurity() {
   clearTotpSetup();
 }
 
+$("totp-restart").addEventListener("click", clearTotpSetup);
+
 $("totp-setup-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
-  guarded(async () => {
-    const data = await api("/api/2fa/setup", { method: "POST", body: { password: form.password.value } });
+  const view = viewVersion;
+  submitOnce(form, async () => {
+    const password = form.password.value;
     form.reset();
+    const data = await api("/api/2fa/setup", { method: "POST", body: { password } });
+    if (view !== viewVersion) return;
     $("totp-secret").value = data.secret;
     drawQr(data.otpauth_uri, $("totp-qr"));
     form.classList.add("d-none");
     $("totp-enable-form").classList.remove("d-none");
     $("totp-enable-code").focus();
+    setupTimer = setTimeout(() => {
+      clearTotpSetup();
+      showAlert("設定已逾時，請重新產生 QR code。", "warning");
+    }, 5 * 60 * 1000);
   });
 });
 
 $("totp-enable-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
-  guarded(async () => {
-    const data = await api("/api/2fa/enable", { method: "POST", body: { code: form.code.value } });
-    form.reset();
+  submitOnce(form, async () => {
+    let data;
+    try {
+      data = await api("/api/2fa/enable", { method: "POST", body: { code: form.code.value } });
+    } catch (err) {
+      if (err.status === 409) await loadSecurity();
+      throw err;
+    }
+    clearTotpSetup();
     $("recovery-codes").textContent = data.recovery_codes.join("\n");
     bootstrap.Modal.getOrCreateInstance($("recovery-modal")).show();
     await loadSecurity();
@@ -749,8 +813,8 @@ $("recovery-modal").addEventListener("hidden.bs.modal", () => { $("recovery-code
 $("totp-disable-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
-  if (!confirm("確定要關閉兩步驟驗證？關閉後只要密碼就能登入，剩下的備用碼也會作廢。")) return;
-  guarded(async () => {
+  if (!confirm("確定要關閉兩步驟驗證？其他裝置會被登出，備用碼和舊重設連結會作廢。")) return;
+  submitOnce(form, async () => {
     try {
       await api("/api/2fa/disable", { method: "POST", body: { password: form.password.value, code: form.code.value } });
     } finally {
@@ -777,7 +841,7 @@ const LOADERS = {
 
 function currentView() {
   const name = location.hash.replace(/^#/, "");
-  return name in LOADERS ? name : "overview";
+  return Object.hasOwn(LOADERS, name) ? name : "overview";
 }
 
 function showSection(name) {
@@ -802,12 +866,14 @@ $("reset-form").addEventListener("submit", (event) => {
     showAlert("兩次輸入的密碼不一樣");
     return;
   }
-  guarded(async () => {
+  const token = resetToken();
+  submitOnce(form, async () => {
     await api("/api/password-reset", {
       method: "POST",
-      body: { token: resetToken(), password: form.password.value, code: form.code.value },
+      body: { token, password: form.password.value, code: form.code.value },
       auth: false,
     });
+    if (token !== resetToken()) return;
     form.reset();
     setToken(null); // 舊的登入在伺服器端已經失效
     history.replaceState(null, "", location.pathname); // 把用過的 token 從網址列和瀏覽紀錄拿掉
@@ -817,21 +883,55 @@ $("reset-form").addEventListener("submit", (event) => {
   });
 });
 
+function clearPrivateView() {
+  clearAlerts();
+  for (const id of ["new-key-modal", "recovery-modal"]) {
+    window.bootstrap?.Modal.getInstance($(id))?.hide();
+  }
+  $("new-key-value").value = "";
+  $("recovery-codes").textContent = "";
+  $("key-form").reset();
+  $("deposit-form").reset();
+  setupRequest++;
+  setupModels = [];
+  $("setup-model").replaceChildren();
+  renderSetup();
+  $("ref-code").value = "";
+  $("ref-details").classList.add("d-none");
+  $("order-card").classList.add("d-none");
+  $("order-empty").classList.remove("d-none");
+  $("order-qr").removeAttribute("src");
+  for (const row of document.querySelectorAll("[data-view] tbody")) row.replaceChildren();
+  for (const id of ["nav-email", "nav-balance", "overview-balance", "order-id", "order-address",
+    "order-amount", "order-contract", "order-status", "order-countdown", "ref-status", "ref-rate", "ref-cap",
+    "ref-earned", "ref-invited", "ref-month"]) {
+    $(id).textContent = "";
+  }
+  currentOrder = null;
+  depositOptions = null;
+  clearInterval(pollTimer);
+  clearInterval(countdownTimer);
+}
+
 function route() {
+  const view = ++viewVersion;
+  clearTotpSetup();
+  $("totp-off").classList.add("d-none");
+  $("totp-disable-form").classList.add("d-none");
+  $("totp-status").textContent = "讀取中…";
+  $("reset-form").reset();
   if (resetToken()) {
+    showMfa(null);
+    $("tab-login").reset();
+    $("tab-register").reset();
+    clearPrivateView();
     $("navbar").classList.add("d-none");
     showSection("reset");
     return;
   }
   if (!getToken()) {
     $("navbar").classList.add("d-none");
-    $("ref-code").value = "";
-    $("ref-details").classList.add("d-none");
-    clearTotpSetup();
-    currentOrder = null;
-    depositOptions = null;
-    clearInterval(pollTimer);
-    clearInterval(countdownTimer);
+    clearPrivateView();
     showSection("auth");
     return;
   }
@@ -843,7 +943,7 @@ function route() {
   if (collapse) collapse.hide();
   guarded(async () => {
     await refreshMe();
-    await LOADERS[name]();
+    if (view === viewVersion && name === currentView() && !resetToken()) await LOADERS[name]();
   });
 }
 
@@ -853,5 +953,12 @@ const applyTheme = () => { document.documentElement.dataset.bsTheme = darkQuery.
 darkQuery.addEventListener("change", applyTheme);
 applyTheme();
 
-window.addEventListener("hashchange", route);
-route();
+// 金鑰和備用碼只顯示一次。必要的樣式或對話框載入失敗時，先擋下操作並說明原因。
+if (!window.bootstrap?.Modal || getComputedStyle($("navbar")).display !== "none") {
+  document.body.replaceChildren(el("p", { role: "alert" },
+    "網頁元件載入失敗，請確認網路能連到 cdn.jsdelivr.net，再重新整理。"));
+} else {
+  $("load-status").hidden = true;
+  window.addEventListener("hashchange", route);
+  route();
+}

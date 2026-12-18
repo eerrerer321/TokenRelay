@@ -197,6 +197,24 @@ document.addEventListener("click", async (event) => {
 
 // ---------------------------------------------------------------- 登入／註冊
 
+// 開了兩步驟驗證的帳號：密碼對了之後伺服器給一張短效的待驗證憑證（只放在記憶體，不存進瀏覽器）
+let mfaToken = null;
+
+function showMfa(token) {
+  mfaToken = token;
+  $("auth-card").classList.toggle("d-none", Boolean(token));
+  $("mfa-card").classList.toggle("d-none", !token);
+  $("forgot-card").classList.add("d-none");
+  if (token) $("mfa-code").focus();
+}
+
+function finishLogin(token) {
+  setToken(token);
+  clearAlerts();
+  if (!location.hash || location.hash === "#") location.hash = "#overview";
+  route();
+}
+
 $("tab-login").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
@@ -206,12 +224,42 @@ $("tab-login").addEventListener("submit", (event) => {
       body: { email: form.email.value, password: form.password.value },
       auth: false,
     });
-    setToken(data.token);
+    form.password.value = "";
+    if (data.mfa_required) {
+      showMfa(data.mfa_token);
+      return;
+    }
     form.reset();
-    clearAlerts();
-    if (!location.hash || location.hash === "#") location.hash = "#overview";
-    route();
+    finishLogin(data.token);
   });
+});
+
+$("mfa-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  guarded(async () => {
+    let data;
+    try {
+      data = await api("/api/login/2fa", {
+        method: "POST",
+        body: { mfa_token: mfaToken, code: form.code.value },
+        auth: false,
+      });
+    } catch (err) {
+      if (err.status === 401) showMfa(null); // 逾時或猜錯太多次：回到輸入密碼
+      throw err;
+    } finally {
+      form.reset();
+    }
+    showMfa(null);
+    $("tab-login").reset();
+    finishLogin(data.token);
+  });
+});
+
+$("mfa-cancel").addEventListener("click", () => {
+  $("mfa-form").reset();
+  showMfa(null);
 });
 
 $("tab-register").addEventListener("submit", (event) => {
@@ -562,8 +610,7 @@ function showOrder(order) {
   startOrderTimers();
 }
 
-function drawQr(address) {
-  const img = $("order-qr");
+function drawQr(address, img = $("order-qr")) {
   if (typeof qrcode !== "function") {
     img.classList.add("d-none"); // QR 函式庫載不到時，還是可以手動複製地址
     return;
@@ -611,6 +658,71 @@ $("deposit-form").addEventListener("submit", (event) => {
   });
 });
 
+// ---------------------------------------------------------------- 帳號安全（兩步驟驗證）
+
+function clearTotpSetup() {
+  // 密鑰只在設定當下顯示；離開或完成後從頁面清掉
+  $("totp-secret").value = "";
+  $("totp-qr").removeAttribute("src");
+  $("totp-enable-form").classList.add("d-none");
+  $("totp-setup-form").classList.remove("d-none");
+}
+
+async function loadSecurity() {
+  const data = await api("/api/2fa");
+  $("totp-status").replaceChildren(
+    data.enabled ? badge("已開啟", "success") : badge("未開啟", "secondary"),
+    data.enabled ? ` 剩 ${data.recovery_codes_left} 組備用碼` : "",
+  );
+  $("totp-off").classList.toggle("d-none", data.enabled);
+  $("totp-disable-form").classList.toggle("d-none", !data.enabled);
+  clearTotpSetup();
+}
+
+$("totp-setup-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  guarded(async () => {
+    const data = await api("/api/2fa/setup", { method: "POST", body: { password: form.password.value } });
+    form.reset();
+    $("totp-secret").value = data.secret;
+    drawQr(data.otpauth_uri, $("totp-qr"));
+    form.classList.add("d-none");
+    $("totp-enable-form").classList.remove("d-none");
+    $("totp-enable-code").focus();
+  });
+});
+
+$("totp-enable-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  guarded(async () => {
+    const data = await api("/api/2fa/enable", { method: "POST", body: { code: form.code.value } });
+    form.reset();
+    $("recovery-codes").textContent = data.recovery_codes.join("\n");
+    bootstrap.Modal.getOrCreateInstance($("recovery-modal")).show();
+    await loadSecurity();
+  });
+});
+
+// 關掉視窗後把備用碼從頁面上清掉
+$("recovery-modal").addEventListener("hidden.bs.modal", () => { $("recovery-codes").textContent = ""; });
+
+$("totp-disable-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  if (!confirm("確定要關閉兩步驟驗證？關閉後只要密碼就能登入，剩下的備用碼也會作廢。")) return;
+  guarded(async () => {
+    try {
+      await api("/api/2fa/disable", { method: "POST", body: { password: form.password.value, code: form.code.value } });
+    } finally {
+      form.reset();
+    }
+    showAlert("已關閉兩步驟驗證", "success");
+    await loadSecurity();
+  });
+});
+
 // ---------------------------------------------------------------- 頁面切換
 
 const LOADERS = {
@@ -622,6 +734,7 @@ const LOADERS = {
   usage: loadUsage,
   ledger: loadLedger,
   referral: loadReferral,
+  security: loadSecurity,
 };
 
 function currentView() {
@@ -654,7 +767,7 @@ $("reset-form").addEventListener("submit", (event) => {
   guarded(async () => {
     await api("/api/password-reset", {
       method: "POST",
-      body: { token: resetToken(), password: form.password.value },
+      body: { token: resetToken(), password: form.password.value, code: form.code.value },
       auth: false,
     });
     form.reset();
@@ -676,6 +789,7 @@ function route() {
     $("navbar").classList.add("d-none");
     $("ref-code").value = "";
     $("ref-details").classList.add("d-none");
+    clearTotpSetup();
     currentOrder = null;
     depositOptions = null;
     clearInterval(pollTimer);

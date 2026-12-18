@@ -43,6 +43,7 @@
         <li class="nav-item st-green"><a class="nav-link" href="#usage">用量紀錄</a></li>
         <li class="nav-item st-amber"><a class="nav-link" href="#ledger">帳本</a></li>
         <li class="nav-item st-red"><a class="nav-link" href="#referral">邀請回饋</a></li>
+        <li class="nav-item st-blue"><a class="nav-link" href="#security">帳號安全</a></li>
       </ul>
     </div>
   </div>
@@ -89,7 +90,7 @@
       </div>
       <div class="col-sm-10 col-md-8 col-lg-5">
         <div class="auth-title mb-3">登入或註冊</div>
-        <div class="card shadow-sm auth-card">
+        <div class="card shadow-sm auth-card" id="auth-card">
           <div class="card-header">
             <ul class="nav nav-tabs card-header-tabs" role="tablist">
               <li class="nav-item" role="presentation">
@@ -140,6 +141,22 @@
             </form>
           </div>
         </div>
+        <!-- 開了兩步驟驗證的帳號：密碼對了之後要再輸入 App 上的驗證碼 -->
+        <div class="card shadow-sm d-none" id="mfa-card">
+          <form class="card-body" id="mfa-form">
+            <h2 class="h5">兩步驟驗證</h2>
+            <div class="mb-3">
+              <label class="form-label" for="mfa-code">驗證碼</label>
+              <input class="form-control font-monospace" id="mfa-code" name="code" autocomplete="one-time-code"
+                     required maxlength="32">
+              <div class="form-text">輸入驗證 App（例如 Google Authenticator）上目前的 6 位數。手機不在身邊時，可以輸入一組備用碼。</div>
+            </div>
+            <button class="btn btn-primary w-100" type="submit">登入</button>
+            <div class="text-center mt-2">
+              <button class="btn btn-link btn-sm" id="mfa-cancel" type="button">改用其他帳號</button>
+            </div>
+          </form>
+        </div>
         <div class="card shadow-sm mt-3 d-none" id="forgot-card">
           <form class="card-body" id="forgot-form">
             <div class="mb-3">
@@ -172,6 +189,12 @@
               <label class="form-label" for="reset-confirm">再輸入一次</label>
               <input class="form-control" id="reset-confirm" name="confirm" type="password"
                      autocomplete="new-password" required minlength="10" maxlength="128">
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="reset-code">兩步驟驗證碼（有開才需要）</label>
+              <input class="form-control font-monospace" id="reset-code" name="code" autocomplete="one-time-code"
+                     maxlength="32">
+              <div class="form-text">驗證 App 上的 6 位數，或一組備用碼。沒開兩步驟驗證就留空。</div>
             </div>
             <button class="btn btn-primary w-100" type="submit">設定新密碼</button>
           </form>
@@ -486,7 +509,91 @@
     </div>
     </div>
   </section>
+
+  <!-- ============================================================ 帳號安全（兩步驟驗證） -->
+  <section data-view="security" class="d-none">
+    <h1 class="h4 mb-3">帳號安全</h1>
+    <div class="card mb-3"><div class="card-body">
+      <h2 class="h5">兩步驟驗證</h2>
+      <p class="mb-2">開啟後，登入時除了密碼，還要輸入手機驗證 App（Google Authenticator、Microsoft Authenticator 等，免費）上每 30 秒更換的 6 位數。
+        密碼外洩時，別人也登不進來。要不要開由你決定。</p>
+      <p class="mb-0">目前狀態：<span id="totp-status">-</span></p>
+    </div></div>
+
+    <!-- 未開啟：輸入密碼 → 掃 QR code → 輸入第一組驗證碼確認 -->
+    <div id="totp-off" class="d-none">
+      <form class="card mb-3" id="totp-setup-form"><div class="card-body">
+        <h2 class="h6">步驟 1：確認密碼</h2>
+        <div class="row g-2 align-items-end">
+          <div class="col-sm-8 col-md-6">
+            <label class="form-label" for="totp-setup-password">目前的密碼</label>
+            <input class="form-control" id="totp-setup-password" name="password" type="password"
+                   autocomplete="current-password" required maxlength="128">
+          </div>
+          <div class="col-auto"><button class="btn btn-primary" type="submit">產生 QR code</button></div>
+        </div>
+      </div></form>
+      <form class="card mb-3 d-none" id="totp-enable-form"><div class="card-body">
+        <h2 class="h6">步驟 2：用驗證 App 掃描</h2>
+        <img id="totp-qr" class="d-block mb-2 border rounded bg-white p-2" alt="兩步驟驗證 QR code" width="220" height="220">
+        <label class="small text-body-secondary" for="totp-secret">無法掃描時，在 App 裡選「輸入設定金鑰」，貼上這串：</label>
+        <div class="input-group mb-3">
+          <input class="form-control font-monospace" id="totp-secret" readonly>
+          <button class="btn btn-outline-primary" type="button" data-copy-from="totp-secret">複製</button>
+        </div>
+        <h2 class="h6">步驟 3：輸入 App 上的 6 位數確認</h2>
+        <div class="row g-2 align-items-end">
+          <div class="col-sm-6 col-md-4">
+            <label class="form-label" for="totp-enable-code">驗證碼</label>
+            <input class="form-control font-monospace" id="totp-enable-code" name="code" inputmode="numeric"
+                   autocomplete="one-time-code" required maxlength="6" pattern="[0-9]{6}">
+          </div>
+          <div class="col-auto"><button class="btn btn-primary" type="submit">開啟兩步驟驗證</button></div>
+        </div>
+      </div></form>
+    </div>
+
+    <!-- 已開啟：關閉要密碼加驗證碼 -->
+    <form class="card mb-3 d-none" id="totp-disable-form"><div class="card-body">
+      <h2 class="h6">關閉兩步驟驗證</h2>
+      <p class="small text-body-secondary">要換手機時，先在這裡關閉，再重新開啟。手機和備用碼都不見了，請聯絡站長。</p>
+      <div class="row g-2 align-items-end">
+        <div class="col-sm-6 col-md-4">
+          <label class="form-label" for="totp-disable-password">目前的密碼</label>
+          <input class="form-control" id="totp-disable-password" name="password" type="password"
+                 autocomplete="current-password" required maxlength="128">
+        </div>
+        <div class="col-sm-6 col-md-4">
+          <label class="form-label" for="totp-disable-code">驗證碼或備用碼</label>
+          <input class="form-control font-monospace" id="totp-disable-code" name="code"
+                 autocomplete="one-time-code" required maxlength="32">
+        </div>
+        <div class="col-auto"><button class="btn btn-outline-danger" type="submit">關閉</button></div>
+      </div>
+    </div></form>
+  </section>
 </main>
+
+<!-- 開啟兩步驟驗證後的備用碼，只顯示一次 -->
+<div class="modal fade" id="recovery-modal" tabindex="-1" aria-labelledby="recovery-title" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title h5" id="recovery-title">備用碼</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="關閉"></button>
+      </div>
+      <div class="modal-body">
+        <div class="alert alert-warning small">兩步驟驗證已開啟。這 10 組備用碼只顯示這一次：手機遺失時，每組可以代替驗證碼登入一次。
+          請抄下來或存在密碼管理工具裡，不要跟手機放在一起。</div>
+        <pre class="font-monospace border rounded p-2 mb-2" id="recovery-codes"></pre>
+        <button class="btn btn-outline-primary btn-sm" type="button" data-copy-from="recovery-codes">複製全部</button>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" data-bs-dismiss="modal">我已經保存好了</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- 新 key 只顯示一次 -->
 <div class="modal fade" id="new-key-modal" tabindex="-1" aria-labelledby="new-key-title" aria-hidden="true">

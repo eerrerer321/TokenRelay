@@ -56,7 +56,7 @@ def make_sessionmaker(engine: AsyncEngine, *, recovery_key: str | None = None) -
     return async_sessionmaker(engine, expire_on_commit=False, info={"recovery_key": recovery_key})
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # 啟動、離線升級和備份共用同一份版本清單。None 只代表尚未綁定環境的舊帳本。
 PROJECT_REQUIRED_TABLES = (
     "users", "web_sessions", "password_resets", "api_keys", "usage_logs", "ledger",
@@ -66,12 +66,14 @@ BOUND_TABLES = ("database_identity", "manual_adjustments", "usage_resolutions", 
                 "daily_budget_reserves", "deposit_order_targets", "usage_overages")
 V2_NEW_TABLES = frozenset({"referral_codes", "referrals", "referral_commissions"})
 V3_NEW_TABLES = frozenset({"referral_terms", "referral_months"})
+V4_NEW_TABLES = frozenset({"user_totp", "totp_recovery_codes"})  # 兩步驟驗證
 _V1_TABLES = frozenset(PROJECT_REQUIRED_TABLES + BOUND_TABLES)
 SCHEMA_TABLES = {
     None: frozenset(PROJECT_REQUIRED_TABLES),
     1: _V1_TABLES,
     2: _V1_TABLES | V2_NEW_TABLES,
     3: _V1_TABLES | V2_NEW_TABLES | V3_NEW_TABLES,
+    4: _V1_TABLES | V2_NEW_TABLES | V3_NEW_TABLES | V4_NEW_TABLES,
 }
 
 

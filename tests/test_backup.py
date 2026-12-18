@@ -29,6 +29,8 @@ def project_tables(version: int | None) -> set[str]:
     if version is None:
         return set(PROJECT_REQUIRED_TABLES)
     names = set(Base.metadata.tables)
+    if version < 4:
+        names -= {"user_totp", "totp_recovery_codes"}
     if version < 3:
         names -= {"referral_terms", "referral_months"}
     if version < 2:
@@ -57,7 +59,7 @@ def make_project_db(path: Path, *, with_user: bool = True, version: int | None =
     conn.close()
 
 
-@pytest.mark.parametrize("version", [None, 1, 2, 3])
+@pytest.mark.parametrize("version", [None, 1, 2, 3, 4])
 def test_sqlite_backup_before_or_after_upgrade(tmp_path, version):
     db = tmp_path / "source.db"
     make_project_db(db, version=version)
@@ -78,7 +80,8 @@ def test_sqlite_backup_before_or_after_upgrade(tmp_path, version):
     (3, "UPDATE database_identity SET schema_version=2", "版本混搭"),
     (3, "DELETE FROM database_identity", "database_identity"),
     (3, "DROP TABLE database_identity", "版本混搭"),
-    (4, None, "版本不相容"),
+    (4, "DROP TABLE user_totp", "user_totp"),
+    (5, None, "版本不相容"),
 ])
 def test_sqlite_bad_version_or_table_set_never_rotates(tmp_path, version, damage, message):
     db = tmp_path / "source.db"
@@ -380,12 +383,13 @@ def test_postgres_backup_failure_scrubs_secret_and_keeps_existing(tmp_path, monk
 
 
 @pytest.mark.parametrize("version, damage, message", [
-    (1, None, None), (2, None, None), (3, None, None),
+    (1, None, None), (2, None, None), (3, None, None), (4, None, None),
     (1, "manual_adjustments", "manual_adjustments"),
     (2, "referral_codes", "referral_codes"),
     (3, "referral_terms", "referral_terms"),
     (3, "mixed", "版本混搭"),
-    (4, None, "版本不相容"),
+    (4, "user_totp", "user_totp"),
+    (5, None, "版本不相容"),
     (3, "restore_error", "database_identity"),
     (3, "no_row", "database_identity"),
     (3, "two_rows", "database_identity"),

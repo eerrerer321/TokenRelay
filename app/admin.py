@@ -21,12 +21,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, func, select
 
 from app import config_edit, referrals
-from app.accounts import RESET_TTL, create_password_reset, iso_utc, referral_settings, reset_link
+from app.accounts import RESET_TTL, create_password_reset, iso_utc, referral_settings, remove_totp, reset_link
 from app.billing import format_usd, usd_to_micro
 from app.chain import RpcError
 from app.config import _MODEL_KEYS, ConfigError, Settings
 from app.db import taiwan_day_start, taiwan_month_start, utcnow
-from app.models import Referral, ReferralCommission, UsageLog, User
+from app.models import Referral, ReferralCommission, UsageLog, User, UserTotp
 from app.reconciliation import (
     DEFAULT_LONG_PENDING_MINUTES,
     REVIEW_STATUSES,
@@ -408,8 +408,20 @@ async def set_inviter_active(user_id: int, body: InviterActiveIn, request: Reque
 async def list_users(request: Request):
     async with request.app.state.sessionmaker() as session:
         rows = (await session.execute(select(User).order_by(User.id))).scalars().all()
+        with_totp = set((await session.execute(
+            select(UserTotp.user_id).where(UserTotp.enabled_at.is_not(None))
+        )).scalars())
     return [{"id": u.id, "email": u.email, "balance_usd": format_usd(u.balance_micro),
-             "created_at": iso_utc(u.created_at)} for u in rows]
+             "created_at": iso_utc(u.created_at), "totp": u.id in with_totp} for u in rows]
+
+
+@router.post("/api/users/{user_id}/disable-2fa", status_code=204)
+async def disable_user_totp(user_id: int, request: Request):
+    """幫手機遺失、備用碼也用完的使用者解除兩步驟驗證。請先用其他方式確認是本人再按。"""
+    async with request.app.state.sessionmaker.begin() as session:
+        if await session.get(User, user_id, with_for_update=True) is None:
+            raise HTTPException(404, "找不到這個使用者")
+        await remove_totp(session, user_id)
 
 
 @router.post("/api/users/{user_id}/reset-link")

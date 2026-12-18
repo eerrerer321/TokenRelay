@@ -58,6 +58,33 @@ class PasswordReset(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
+class UserTotp(Base):
+    """使用者自己開啟的兩步驟驗證（Google Authenticator 等 App）。沒有這列 = 沒開。
+
+    enabled_at 是 None：已產生密鑰、還在等使用者輸入第一組驗證碼確認，登入時不要求驗證碼。
+    last_step：最後一次用過的驗證碼區間，同一組驗證碼不能用第二次（被偷看到也不能重放）。
+    """
+
+    __tablename__ = "user_totp"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    secret: Mapped[str] = mapped_column(String(64))
+    enabled_at: Mapped[datetime | None]
+    last_step: Mapped[int] = mapped_column(BigInteger, default=0)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class TotpRecoveryCode(Base):
+    """手機遺失時用的備用碼。只存雜湊，每組只能用一次。"""
+
+    __tablename__ = "totp_recovery_codes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    used_at: Mapped[datetime | None]
+
+
 class ApiKey(Base):
     """給 Cherry Studio 之類工具用的 sk- key。只存雜湊，完整 key 只在建立時顯示一次。"""
 

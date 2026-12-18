@@ -407,15 +407,27 @@ async function loadUsers() {
   if (!users.length) return emptyRow(tbody, 5, "還沒有使用者");
   tbody.replaceChildren(...users.map((u) => el("tr", {},
     el("td", {}, u.id),
-    el("td", {}, u.email),
+    el("td", {}, u.email, u.totp ? el("span", { class: "badge text-bg-success ms-1" }, "2FA") : null),
     el("td", { class: "text-end font-monospace" }, trimPrice(u.balance_usd) || "0"),
     el("td", { class: "small" }, fmtTime(u.created_at)),
     el("td", { class: "text-end text-nowrap" },
       el("button", { class: "btn btn-sm btn-outline-secondary me-1", type: "button", onclick: () => resetLink(u) },
         "重設密碼連結"),
+      u.totp ? el("button", { class: "btn btn-sm btn-outline-danger me-1", type: "button",
+        onclick: () => disableTotp(u) }, "解除 2FA") : null,
       el("button", { class: "btn btn-sm btn-outline-primary", type: "button", onclick: () => openCredit(u) },
         "調整餘額")),
   )));
+}
+
+/** 使用者手機遺失、備用碼也用完時，幫他解除兩步驟驗證。按之前請先用其他管道確認是本人。 */
+function disableTotp(user) {
+  if (!confirm(`確定要解除 ${user.email} 的兩步驟驗證？\n請先用其他管道確認是本人：解除後只要密碼就能登入。`)) return;
+  guarded(async () => {
+    await api(`/admin/api/users/${user.id}/disable-2fa`, { method: "POST" });
+    showAlert(`已解除 ${user.email} 的兩步驟驗證`, "success");
+    await loadUsers();
+  });
 }
 
 function resetLink(user) {

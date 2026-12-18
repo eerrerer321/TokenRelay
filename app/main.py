@@ -136,6 +136,7 @@ def create_app(
             log.warning("已處理 %s 筆遺留預扣，請至後台核對未結案項目", recovered)
         state.limiter = ConcurrencyLimiter(settings.max_concurrent_per_user)
         state.login_guard = LoginGuard(settings.login_max_failures, settings.login_lock_minutes * 60)
+        state.mfa_challenges = {}  # 密碼已對、等待兩步驟驗證碼的登入（見 accounts.start_mfa_challenge）
         # 忘記密碼的申請次數（每次申請都算，不只失敗）；測試會把 send_mail 換成假的
         state.forgot_email_guard = LoginGuard(accounts.FORGOT_PER_EMAIL, accounts.FORGOT_WINDOW_SECONDS)
         state.forgot_ip_guard = LoginGuard(accounts.FORGOT_PER_IP, accounts.FORGOT_WINDOW_SECONDS)

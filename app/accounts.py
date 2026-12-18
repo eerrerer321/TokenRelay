@@ -8,7 +8,10 @@ import hmac
 import logging
 import math
 import secrets
+import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 
 import anyio
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
@@ -17,12 +20,22 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from app import referrals
+from app import referrals, totp
 from app.billing import format_usd
 from app.config import EMAIL_RE
 from app.mailer import reset_message
 from app.db import taiwan_month_start, utcnow
-from app.models import ApiKey, Ledger, PasswordReset, ReferralCommission, UsageLog, User, WebSession
+from app.models import (
+    ApiKey,
+    Ledger,
+    PasswordReset,
+    ReferralCommission,
+    TotpRecoveryCode,
+    UsageLog,
+    User,
+    UserTotp,
+    WebSession,
+)
 from app.security import (
     DUMMY_PASSWORD_HASH,
     hash_password,
@@ -155,14 +168,220 @@ async def login(body: LoginIn, request: Request):
         if current_hash is None or not hmac.compare_digest(current_hash, stored):
             guard.record_failure(*keys)
             raise HTTPException(401, "email 或密碼錯誤")
-        session.add(WebSession(user_id=row.id, token_hash=sha256_hex(token), expires_at=expires_at))
+        needs_code = await totp_enabled(session, row.id)
+        if not needs_code:
+            session.add(WebSession(user_id=row.id, token_hash=sha256_hex(token), expires_at=expires_at))
+    if needs_code:
+        # 密碼對了，但這個帳號開了兩步驟驗證：先發一張短效的「待驗證」憑證，輸入驗證碼後才給登入 token。
+        # 密碼失敗次數先不清，等驗證碼也通過才算本人登入成功。
+        return start_mfa_challenge(request.app.state, row.id, stored, email)
     guard.reset(keys[1])  # 本人登入成功，之前打錯的次數不再累計；IP 的不清（攻擊者可以用自己的帳號登入來洗掉）
     return {"token": token, "expires_at": iso_utc(expires_at)}
+
+
+# ---------------------------------------------------------------- 兩步驟驗證（TOTP）
+
+MFA_TTL_SECONDS = 300  # 密碼對了之後，5 分鐘內要輸入驗證碼
+MFA_MAX_ATTEMPTS = 5  # 同一張待驗證憑證最多猜 5 次，之後要重新輸入密碼
+
+
+@dataclass
+class MfaChallenge:
+    """密碼已通過、等待驗證碼的登入。存在記憶體（同 LoginGuard，單一程序；重啟後重新輸入密碼即可）。"""
+
+    user_id: int
+    password_hash: str  # 送出驗證碼時再比一次：中間改過密碼的話，這張憑證就失效
+    email: str
+    expires_at: float
+    attempts: int = 0
+
+
+def start_mfa_challenge(state, user_id: int, password_hash: str, email: str) -> dict:
+    challenges: dict[str, MfaChallenge] = state.mfa_challenges
+    now = time.monotonic()
+    for key in [k for k, c in challenges.items() if c.expires_at <= now]:
+        del challenges[key]
+    token = "mfa-" + secrets.token_urlsafe(32)
+    challenges[sha256_hex(token)] = MfaChallenge(user_id, password_hash, email, now + MFA_TTL_SECONDS)
+    return {"mfa_required": True, "mfa_token": token, "expires_in": MFA_TTL_SECONDS}
+
+
+async def totp_enabled(session, user_id: int) -> bool:
+    return (await session.execute(
+        select(UserTotp.user_id).where(UserTotp.user_id == user_id, UserTotp.enabled_at.is_not(None))
+    )).first() is not None
+
+
+async def consume_second_factor(session, user_id: int, code: str) -> bool:
+    """App 上的 6 位數驗證碼或一組備用碼，正確就「用掉」：同一組不能用第二次。要在呼叫端的交易裡執行。"""
+    code = totp.normalize_code(code)
+    if totp.is_totp_code(code):
+        secret = (await session.execute(
+            select(UserTotp.secret).where(UserTotp.user_id == user_id, UserTotp.enabled_at.is_not(None))
+        )).scalar_one_or_none()
+        step = totp.match_step(secret, code) if secret else None
+        if step is None:
+            return False
+        # 條件式 UPDATE：只有比上次用過的區間新才算數，兩個請求同時拿同一組碼也只有一個會成功
+        return (await session.execute(
+            update(UserTotp)
+            .where(UserTotp.user_id == user_id, UserTotp.last_step < step)
+            .values(last_step=step)
+            .execution_options(synchronize_session=False)
+        )).rowcount == 1
+    if not code:
+        return False
+    return (await session.execute(
+        update(TotpRecoveryCode)
+        .where(TotpRecoveryCode.user_id == user_id, TotpRecoveryCode.code_hash == sha256_hex(code),
+               TotpRecoveryCode.used_at.is_(None))
+        .values(used_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )).rowcount == 1
+
+
+class LoginCodeIn(BaseModel):
+    mfa_token: str = Field(max_length=128)
+    code: str = Field(max_length=32)
+
+
+@router.post("/login/2fa")
+async def login_second_factor(body: LoginCodeIn, request: Request):
+    """登入第二步：輸入 App 上的驗證碼（或備用碼），換成真正的登入 token。"""
+    state = request.app.state
+    guard = state.login_guard
+    ip_key = f"ip:{client_ip(request)}"
+    check_not_locked(request, ip_key)
+    challenge_key = sha256_hex(body.mfa_token)
+    # 先取出來：同一張憑證同時送很多次，也只有一個請求拿得到
+    challenge = state.mfa_challenges.pop(challenge_key, None)
+    if challenge is None or challenge.expires_at <= time.monotonic():
+        guard.record_failure(ip_key)
+        raise HTTPException(401, "驗證已逾時，請重新輸入密碼登入")
+    email_key = f"email:{challenge.email}"
+    try:
+        check_not_locked(request, ip_key, email_key)
+    except HTTPException:
+        state.mfa_challenges[challenge_key] = challenge  # 只是被擋，憑證還給使用者，等時間到再試
+        raise
+    token = new_session_token()
+    expires_at = utcnow() + timedelta(hours=state.settings.session_ttl_hours)
+    async with state.sessionmaker.begin() as session:
+        current_hash = (await session.execute(
+            select(User.password_hash).where(User.id == challenge.user_id).with_for_update(read=True)
+        )).scalar_one_or_none()
+        if current_hash is None or not hmac.compare_digest(current_hash, challenge.password_hash):
+            raise HTTPException(401, "密碼已經變更，請重新登入")
+        if not await consume_second_factor(session, challenge.user_id, body.code):
+            guard.record_failure(ip_key, email_key)
+            challenge.attempts += 1
+            if challenge.attempts < MFA_MAX_ATTEMPTS:
+                state.mfa_challenges[challenge_key] = challenge
+            raise HTTPException(400, "驗證碼錯誤或已經用過")
+        session.add(WebSession(user_id=challenge.user_id, token_hash=sha256_hex(token), expires_at=expires_at))
+    guard.reset(email_key)
+    return {"token": token, "expires_at": iso_utc(expires_at)}
+
+
+def totp_issuer(settings) -> str:
+    """App 裡顯示的網站名稱：有填 public_url 就用網域。"""
+    return urlparse(settings.public_url).hostname or "AI模型轉發站"
+
+
+class PasswordConfirmIn(BaseModel):
+    password: str = Field(max_length=128)
+
+
+class TotpCodeIn(BaseModel):
+    code: str = Field(max_length=32)
+
+
+class TotpDisableIn(BaseModel):
+    password: str = Field(max_length=128)
+    code: str = Field(max_length=32)
+
+
+async def confirm_password(request: Request, user: User, password: str) -> None:
+    """開關兩步驟驗證前再輸入一次密碼：登入 token 被偷時，對方不能自己開或關。
+
+    密碼錯回 403 而不是 401：網頁收到 401 會當作登入過期，直接把人登出。
+    """
+    keys = (f"ip:{client_ip(request)}", f"email:{user.email}")
+    check_not_locked(request, *keys)
+    if not await anyio.to_thread.run_sync(verify_password, password, user.password_hash):
+        request.app.state.login_guard.record_failure(*keys)
+        raise HTTPException(403, "密碼錯誤")
+
+
+@router.get("/2fa")
+async def totp_status(request: Request, user: User = Depends(current_user)):
+    async with request.app.state.sessionmaker() as session:
+        enabled = await totp_enabled(session, user.id)
+        left = (await session.execute(
+            select(func.count()).select_from(TotpRecoveryCode)
+            .where(TotpRecoveryCode.user_id == user.id, TotpRecoveryCode.used_at.is_(None))
+        )).scalar_one() if enabled else 0
+    return {"enabled": enabled, "recovery_codes_left": left}
+
+
+@router.post("/2fa/setup")
+async def totp_setup(body: PasswordConfirmIn, request: Request, user: User = Depends(current_user)):
+    """產生新的密鑰（給 App 掃的 QR code）。要再用 /2fa/enable 輸入一組驗證碼確認後才會生效。"""
+    await confirm_password(request, user, body.password)
+    secret = totp.new_secret()
+    async with request.app.state.sessionmaker.begin() as session:
+        await session.execute(select(User.id).where(User.id == user.id).with_for_update())
+        if await totp_enabled(session, user.id):
+            raise HTTPException(409, "已經開啟兩步驟驗證；要換手機請先關閉再重新設定")
+        await session.execute(delete(UserTotp).where(UserTotp.user_id == user.id))
+        session.add(UserTotp(user_id=user.id, secret=secret))
+    return {"secret": secret,
+            "otpauth_uri": totp.provisioning_uri(secret, user.email, totp_issuer(request.app.state.settings))}
+
+
+@router.post("/2fa/enable")
+async def totp_enable(body: TotpCodeIn, request: Request, user: User = Depends(current_user)):
+    """輸入 App 上的第一組驗證碼，確認手機設定正確後才正式開啟，並發 10 組備用碼（只顯示這一次）。"""
+    codes = totp.new_recovery_codes()
+    async with request.app.state.sessionmaker.begin() as session:
+        await session.execute(select(User.id).where(User.id == user.id).with_for_update())
+        pending = await session.get(UserTotp, user.id)
+        if pending is None or pending.enabled_at is not None:
+            raise HTTPException(409, "請先產生 QR code" if pending is None else "已經開啟兩步驟驗證")
+        step = totp.match_step(pending.secret, totp.normalize_code(body.code))
+        if step is None:
+            raise HTTPException(400, "驗證碼不對：請確認手機時間正確，輸入 App 上目前顯示的 6 位數")
+        pending.enabled_at, pending.last_step = utcnow(), step
+        await session.execute(delete(TotpRecoveryCode).where(TotpRecoveryCode.user_id == user.id))
+        session.add_all(TotpRecoveryCode(user_id=user.id, code_hash=sha256_hex(totp.normalize_code(c)))
+                        for c in codes)
+    return {"recovery_codes": codes, "note": "備用碼只顯示這一次，每組只能用一次。手機遺失時用它登入"}
+
+
+@router.post("/2fa/disable", status_code=204)
+async def totp_disable(body: TotpDisableIn, request: Request, user: User = Depends(current_user)):
+    """關閉兩步驟驗證：要密碼，加上一組驗證碼或備用碼。"""
+    await confirm_password(request, user, body.password)
+    async with request.app.state.sessionmaker.begin() as session:
+        await session.execute(select(User.id).where(User.id == user.id).with_for_update())
+        if not await totp_enabled(session, user.id):
+            raise HTTPException(409, "沒有開啟兩步驟驗證")
+        if not await consume_second_factor(session, user.id, body.code):
+            request.app.state.login_guard.record_failure(f"ip:{client_ip(request)}", f"email:{user.email}")
+            raise HTTPException(400, "驗證碼錯誤或已經用過")
+        await remove_totp(session, user.id)
+
+
+async def remove_totp(session, user_id: int) -> None:
+    """刪掉密鑰與備用碼（使用者自己關閉，或站長幫遺失手機的人解除）。"""
+    await session.execute(delete(TotpRecoveryCode).where(TotpRecoveryCode.user_id == user_id))
+    await session.execute(delete(UserTotp).where(UserTotp.user_id == user_id))
 
 
 class PasswordResetIn(BaseModel):
     token: str = Field(max_length=128)
     password: str = Field(min_length=10, max_length=128)
+    code: str = Field(default="", max_length=32)  # 有開兩步驟驗證才需要：驗證碼或備用碼
 
 
 class PasswordForgotIn(BaseModel):
@@ -248,6 +467,13 @@ async def reset_password(body: PasswordResetIn, request: Request):
         email = (await session.execute(
             select(User.email).where(User.id == row.user_id).with_for_update()
         )).scalar_one_or_none()
+        if email is not None and await totp_enabled(session, row.user_id):
+            # 開了兩步驟驗證：只拿到信箱（重設連結）還不夠，要再加驗證碼，不然信箱被盜就能繞過。
+            # 驗證碼錯時交易回滾，連結不會被用掉；錯的次數照帳號計，換 IP 也不能一直猜。
+            check_not_locked(request, f"email:{email}")
+            if not await consume_second_factor(session, row.user_id, body.code):
+                guard.record_failure(ip_key, f"email:{email}")
+                raise HTTPException(400, "這個帳號開了兩步驟驗證：請輸入 App 上的 6 位數驗證碼或一組備用碼")
         used = email is not None and (await session.execute(
             update(PasswordReset)
             .where(PasswordReset.id == row.id, PasswordReset.used_at.is_(None), PasswordReset.expires_at > now)

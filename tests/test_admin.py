@@ -394,6 +394,25 @@ async def test_reset_link_sets_new_password_once_and_logs_out_everywhere(ah):
     assert again.status_code == 400
 
 
+async def test_owner_can_remove_totp_for_a_user_who_lost_the_phone(ah):
+    from app import totp
+
+    token, _, user_id = await setup_friend(ah)
+    c = ah.client
+    secret = (await c.post("/api/2fa/setup", json={"password": "friend-pass-1"}, headers=auth(token))).json()["secret"]
+    code = totp.code_at(secret, totp.current_step())
+    assert (await c.post("/api/2fa/enable", json={"code": code}, headers=auth(token))).status_code == 200
+    assert (await c.get("/admin/api/users")).json()[0]["totp"] is True
+    login = {"email": "f@example.com", "password": "friend-pass-1"}
+    assert (await c.post("/api/login", json=login)).json()["mfa_required"] is True
+    # 會改東西的後台請求一樣要帶 X-Admin-Request（防 CSRF）
+    assert (await c.post(f"/admin/api/users/{user_id}/disable-2fa")).status_code == 403
+    assert (await c.post(f"/admin/api/users/{user_id}/disable-2fa", headers=ADMIN)).status_code == 204
+    assert (await c.get("/admin/api/users")).json()[0]["totp"] is False
+    assert "token" in (await c.post("/api/login", json=login)).json()
+    assert (await c.post("/admin/api/users/999/disable-2fa", headers=ADMIN)).status_code == 404
+
+
 async def test_reset_link_expires(ah, monkeypatch):
     _, _, user_id = await setup_friend(ah)
     token = (await ah.client.post(f"/admin/api/users/{user_id}/reset-link", headers=ADMIN)).json()["link"]

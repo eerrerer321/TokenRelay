@@ -71,6 +71,23 @@ async def test_web_files_cannot_reach_outside_static_dir(h):
         assert "ConfigError" not in r.text
 
 
+async def test_web_files_never_resolve_unc_paths(h, monkeypatch):
+    """CVE-2026-48818：Windows 上 StaticFiles 會對 \\\\主機\\share 呼叫 realpath，伺服器主動連 SMB 並送出 NTLM 雜湊。"""
+    import os
+
+    seen, real = [], os.path.realpath
+
+    def spy(path, *args, **kwargs):
+        seen.append(str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", spy)
+    for path in ("/%5C%5Cattacker.invalid%5Cshare%5Cx", "/%5C%5C%3F%5CUNC%5Cattacker.invalid%5Cshare"):
+        r = await h.client.get(path)
+        assert r.status_code == 404, path
+    assert not [p for p in seen if p.startswith("\\\\")], seen
+
+
 async def test_model_prices_require_login_and_hide_upstream(h):
     assert (await h.client.get("/api/models")).status_code == 401
     await h.add_model("text-only", input_price=300_000, output_price=1_200_000, max_output_tokens=8192,

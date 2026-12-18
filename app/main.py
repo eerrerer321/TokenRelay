@@ -23,7 +23,18 @@ from app.instance_lock import instance_lock
 from app.mailer import smtp_send
 from app.security import WEB_SECURITY_HEADERS, LoginGuard
 
+
+def _omit_access_query(record: logging.LogRecord) -> bool:
+    """保留存取紀錄，但不寫入對帳查詢的信箱等參數。"""
+    # Uvicorn 的 HTTP 存取紀錄依序傳入來源、方法、路徑含查詢、HTTP 版本、狀態碼。
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str) and "?" in args[2]:
+        record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+    return True
+
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("uvicorn.access").addFilter(_omit_access_query)
 # 節點網址可能把金鑰放在路徑或查詢參數；不要將整個請求網址寫入排程日誌。
 for logger_name in ("httpx", "httpcore"):
     logging.getLogger(logger_name).setLevel(logging.WARNING)

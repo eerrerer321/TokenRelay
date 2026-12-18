@@ -146,6 +146,17 @@ async def test_cli_adjustment_retry_and_operational_alerts(h, tmp_path, monkeypa
     assert await settle(h.sm, late.id, cost=0, status="upstream_unreachable")
 
 
+def test_access_log_keeps_route_and_status_but_omits_query():
+    logger = logging.getLogger("uvicorn.access")
+    for suffix in ("", "?page=1&user_email=sample%40example.test"):
+        record = logger.makeRecord(
+            logger.name, logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1:5000", "GET", "/admin/api/reconciliation" + suffix, "1.1", 400), None,
+        )
+        assert logger.filter(record)
+        assert record.getMessage() == '127.0.0.1:5000 - "GET /admin/api/reconciliation HTTP/1.1" 400'
+
+
 async def test_ready_distinguishes_uninitialized_chain_and_does_not_log_rpc_secrets(h, caplog):
     assert (await h.client.get("/health")).status_code == 200
     assert (await h.client.get("/ready")).status_code == 503

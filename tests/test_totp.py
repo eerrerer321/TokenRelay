@@ -1,5 +1,6 @@
 """兩步驟驗證（TOTP）：演算法、開啟／關閉、登入第二步、防重放、防暴力猜碼、重設密碼。"""
 
+import asyncio
 import base64
 from urllib.parse import parse_qs, urlparse
 
@@ -21,6 +22,8 @@ def test_rfc6238_reference_vector():
     assert totp.match_step(secret, "287082", now=59 + 90) is None  # 太晚就不行
     assert totp.match_step(secret, "28708", now=59) is None
     assert totp.match_step(secret, "abcdef", now=59) is None
+    assert totp.match_step(secret, "２８７０８２", now=59) is None
+    assert totp.match_step(secret, totp.code_at(secret, 0), now=0) == 0
 
 
 def test_provisioning_uri_is_what_authenticator_apps_scan():
@@ -188,3 +191,61 @@ async def test_users_without_totp_reset_and_log_in_as_before(h):
     assert r.status_code == 204
     data = await login_first_step(h, "brand-new-pass-1")
     assert set(data) == {"token", "expires_at"}  # 沒開兩步驟驗證的人，登入回應跟以前一模一樣
+
+
+async def test_setup_is_session_bound_and_expires(h):
+    first = await h.register_login()
+    second = (await login_first_step(h))["token"]
+    setup = await h.client.post("/api/2fa/setup", json={"password": PASSWORD}, headers=auth(first))
+    body = {"code": code_for(setup.json()["secret"])}
+    assert (await h.client.post("/api/2fa/enable", json=body, headers=auth(second))).status_code == 409
+    async with h.sm() as s:
+        assert await s.scalar(select(UserTotp)) is None  # 未完成的密鑰不進備份
+    pending = next(iter(h.app.state.totp_setups.values()))
+    pending.expires_at = 0
+    assert (await h.client.post("/api/2fa/enable", json=body, headers=auth(first))).status_code == 409
+    assert "token" in await login_first_step(h)
+
+
+async def test_setup_limits_errors_and_rejects_non_ascii_digits(h):
+    token = await h.register_login()
+    await h.client.post("/api/2fa/setup", json={"password": PASSWORD}, headers=auth(token))
+    for _ in range(h.app.state.settings.login_max_failures):
+        r = await h.client.post("/api/2fa/enable", json={"code": "１２３４５６"}, headers=auth(token))
+        assert r.status_code == 400
+    r = await h.client.post("/api/2fa/enable", json={"code": "123456"}, headers=auth(token))
+    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+
+
+async def test_factor_changes_revoke_other_sessions_and_old_reset_links_but_keep_api_keys(h):
+    current, key = await h.user_with_key()
+    old = (await login_first_step(h))["token"]
+    await enable_totp(h, current)
+    assert (await h.client.get("/api/me", headers=auth(old))).status_code == 401
+    async with h.sm.begin() as s:
+        reset = accounts.create_password_reset(s, await s.scalar(select(User.id)))
+    challenge = (await login_first_step(h))["mfa_token"]
+    assert (await h.client.post("/api/login/2fa", json={"mfa_token": challenge, "code": "１２３４５６"})).status_code == 400
+    async with h.sm() as s:
+        secret = await s.scalar(select(UserTotp.secret))
+    body = {"password": PASSWORD, "code": code_for(secret, 1)}
+    assert (await h.client.post("/api/2fa/disable", json=body, headers=auth(current))).status_code == 204
+    assert (await h.client.get("/api/me", headers=auth(current))).status_code == 200
+    assert (await h.client.get("/v1/models", headers=auth(key))).status_code == 200
+    r = await h.client.post("/api/password-reset", json={"token": reset, "password": "brand-new-pass-1"})
+    assert r.status_code == 400
+    _, codes, _ = await enable_totp(h, current)
+    r = await h.client.post("/api/login/2fa", json={"mfa_token": challenge, "code": codes[0]})
+    assert r.status_code == 401
+    assert (await h.client.get("/api/2fa", headers=auth(current))).json()["recovery_codes_left"] == 10
+
+
+async def test_simultaneous_challenges_can_consume_a_recovery_code_only_once(h):
+    token = await h.register_login()
+    _, codes, _ = await enable_totp(h, token)
+    tickets = [(await login_first_step(h))["mfa_token"] for _ in range(2)]
+    results = await asyncio.gather(*(
+        h.client.post("/api/login/2fa", json={"mfa_token": ticket, "code": codes[0]}) for ticket in tickets
+    ))
+    assert sorted(r.status_code for r in results) == [200, 400]
+    assert (await h.client.get("/api/2fa", headers=auth(token))).json()["recovery_codes_left"] == 9

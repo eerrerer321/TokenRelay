@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
+from starlette.datastructures import MutableHeaders
 
 from app import accounts, admin, apis, deposits, relay
 from app.billing import ConcurrencyLimiter, settle_abandoned_holds
@@ -36,7 +37,29 @@ class WebFiles(StaticFiles):
     async def get_response(self, path, scope):
         response = await super().get_response(path, scope)
         response.headers.update(WEB_SECURITY_HEADERS)
+        response.headers["Cache-Control"] = "no-cache"  # 檔名固定，部署後需重新驗證前端版本
         return response
+
+
+class PrivateApiResponses:
+    """帳號、後台及模型回應可能含密鑰或個資。只改標頭，不緩衝串流內容。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith(("/api/", "/admin/api/", "/v1/")):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_private(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store"
+                headers["X-Content-Type-Options"] = "nosniff"
+            await send(message)
+
+        await self.app(scope, receive, send_private)
 
 
 class BodySizeLimit:
@@ -137,6 +160,7 @@ def create_app(
         state.limiter = ConcurrencyLimiter(settings.max_concurrent_per_user)
         state.login_guard = LoginGuard(settings.login_max_failures, settings.login_lock_minutes * 60)
         state.mfa_challenges = {}  # 密碼已對、等待兩步驟驗證碼的登入（見 accounts.start_mfa_challenge）
+        state.totp_setups = {}  # 尚未確認的 QR code 只留在本程序，重啟後重新設定
         # 忘記密碼的申請次數（每次申請都算，不只失敗）；測試會把 send_mail 換成假的
         state.forgot_email_guard = LoginGuard(accounts.FORGOT_PER_EMAIL, accounts.FORGOT_WINDOW_SECONDS)
         state.forgot_ip_guard = LoginGuard(accounts.FORGOT_PER_IP, accounts.FORGOT_WINDOW_SECONDS)
@@ -162,6 +186,7 @@ def create_app(
     app = FastAPI(title="AI 模型轉發站", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodySizeLimit, limit=settings.max_body_bytes)
+    app.add_middleware(PrivateApiResponses)
     app.add_exception_handler(relay.OpenAIError, relay.openai_error_handler)
     app.include_router(relay.router)
     app.include_router(apis.router)

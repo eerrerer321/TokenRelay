@@ -43,10 +43,10 @@ def current_step(now: float | None = None) -> int:
 
 def match_step(secret: str, code: str, now: float | None = None) -> int | None:
     """驗證碼對的話回傳它屬於哪個區間（用來擋同一組碼重複使用），不對回 None。"""
-    if len(code) != DIGITS or not code.isdigit():
+    if not is_totp_code(code):
         return None
     step = current_step(now)
-    for candidate in range(step - WINDOW, step + WINDOW + 1):
+    for candidate in range(max(0, step - WINDOW), step + WINDOW + 1):
         if hmac.compare_digest(code_at(secret, candidate), code):
             return candidate
     return None
@@ -66,7 +66,7 @@ def normalize_code(code: str) -> str:
 
 
 def is_totp_code(code: str) -> bool:
-    return len(code) == DIGITS and code.isdigit()
+    return len(code) == DIGITS and code.isascii() and code.isdigit()
 
 
 def new_recovery_codes() -> list[str]:

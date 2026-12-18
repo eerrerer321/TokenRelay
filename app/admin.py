@@ -421,7 +421,11 @@ async def disable_user_totp(user_id: int, request: Request):
     async with request.app.state.sessionmaker.begin() as session:
         if await session.get(User, user_id, with_for_update=True) is None:
             raise HTTPException(404, "找不到這個使用者")
+        if not await session.scalar(select(UserTotp.enabled_at).where(UserTotp.user_id == user_id)):
+            return
         await remove_totp(session, user_id)
+        request.app.state.totp_setups.pop(user_id, None)
+        log.info("站長解除兩步驟驗證，user_id=%s", user_id)
 
 
 @router.post("/api/users/{user_id}/reset-link")

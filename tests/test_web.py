@@ -26,6 +26,22 @@ async def test_index_is_served_with_security_headers(h):
     assert js.status_code == 200
     assert "javascript" in js.headers["content-type"]
     assert "content-security-policy" in js.headers
+    assert js.headers["cache-control"] == r.headers["cache-control"] == "no-cache"
+
+
+async def test_private_api_results_and_errors_are_never_cached(h):
+    token, key = await h.user_with_key()
+    responses = [
+        await h.client.get("/api/me", headers=auth(token)),
+        await h.client.post("/api/2fa/setup", json={"password": "correct-horse-1"}, headers=auth(token)),
+        await h.client.get("/v1/models", headers=auth(key)),
+        await h.client.get("/api/me"),
+        await h.client.post("/api/login", content=b"{}", headers={"Content-Length": "99999999"}),
+    ]
+    assert [r.status_code for r in responses] == [200, 200, 200, 401, 413]
+    for response in responses:
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-content-type-options"] == "nosniff"
 
 
 async def test_api_routes_are_not_shadowed_by_web_files(h):

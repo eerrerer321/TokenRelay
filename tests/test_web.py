@@ -79,6 +79,8 @@ async def test_web_files_never_resolve_unc_paths(h, monkeypatch):
 
     def spy(path, *args, **kwargs):
         seen.append(str(path))
+        if str(path).startswith("\\\\"):
+            pytest.fail("不應解析 UNC 路徑")  # 即使框架退版也不讓測試真的連到網路磁碟
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(os.path, "realpath", spy)
@@ -86,6 +88,17 @@ async def test_web_files_never_resolve_unc_paths(h, monkeypatch):
         r = await h.client.get(path)
         assert r.status_code == 404, path
     assert not [p for p in seen if p.startswith("\\\\")], seen
+
+
+async def test_static_file_ranges_are_merged_and_invalid_ranges_rejected(h):
+    full = await h.client.get("/app.js")
+    assert full.status_code == 200
+    part = await h.client.get("/app.js", headers={"Range": "bytes=4-9,0-5,6-11"})
+    assert part.status_code == 206
+    assert part.headers["content-range"] == f"bytes 0-11/{len(full.content)}"
+    assert part.content == full.content[:12]
+    invalid = await h.client.get("/app.js", headers={"Range": f"bytes={len(full.content)}-"})
+    assert invalid.status_code == 416
 
 
 async def test_model_prices_require_login_and_hide_upstream(h):

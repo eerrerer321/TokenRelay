@@ -148,7 +148,7 @@ async def _reset_postgres(app: FastAPI) -> None:
     # 測試資料使用固定的首筆 ID；連同序號一起重設，保留 database_identity。
     async with app.state.sessionmaker.begin() as s:
         await s.execute(text(
-            "TRUNCATE users, web_sessions, password_resets, api_keys, usage_logs, ledger, "
+            "TRUNCATE users, web_sessions, password_resets, user_totp, totp_recovery_codes, api_keys, usage_logs, ledger, "
             "deposit_orders, chain_transfers, chain_cursors, manual_adjustments, usage_resolutions, "
             "deposit_order_targets, usage_references, usage_overages, daily_budget_reserves, "
             "referral_codes, referrals, referral_commissions, referral_terms, referral_months RESTART IDENTITY"

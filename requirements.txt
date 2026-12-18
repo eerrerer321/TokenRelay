@@ -1,4 +1,4 @@
-# 版本鎖定成開發機（Python 3.10）目前已安裝、測試通過的版本。
+# 以 Python 3.10 驗證的部署與測試版本。
 # 新電腦安裝：python -m venv .venv  →  .venv\Scripts\activate  →  pip install -r requirements.txt
 
 # 網站與轉發
@@ -6,6 +6,7 @@ fastapi==0.140.13
 starlette==1.7.0
 uvicorn==0.34.2
 httpx==0.28.1
+idna==3.15
 anyio==4.13.0
 pydantic==2.10.6
 

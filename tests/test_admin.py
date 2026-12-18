@@ -85,6 +85,18 @@ async def ah(tmp_path):
 # ---------------------------------------------------------------- 只限本機
 
 
+async def test_admin_query_limits_preserve_public_isolation(ah):
+    query = "/admin/api/reconciliation?page=1&page_size=20" + "&tag=1" * 62
+    assert (await ah.client.get(query)).status_code == 200
+    excess = query + "&tag=2"
+    r = await ah.client.get(excess)
+    assert r.status_code == 400 and "查詢" in r.json()["detail"]
+    assert r.headers["cache-control"] == "no-store"
+    assert (await ah.client.post(excess.replace("reconciliation", "users/1/reset-link"))).status_code == 403
+    async with await remote_client(_public_app(ah.app), base_url="https://relay.example.com") as public:
+        assert (await public.get(excess)).status_code == 404
+
+
 async def test_admin_page_is_served_locally_with_security_headers(ah):
     r = await ah.client.get("/admin")
     assert r.status_code == 200 and "text/html" in r.headers["content-type"]
@@ -108,7 +120,8 @@ async def remote_client(app, *, client=("127.0.0.1", 5000), base_url="http://loc
 ], ids=["internet", "lan", "foreign-host", "proxied", "cloudflare"])
 async def test_admin_is_invisible_from_anywhere_but_this_computer(ah, client, base_url, headers):
     async with await remote_client(ah.app, client=client, base_url=base_url) as other:
-        for path in ("/admin", "/admin/admin.js", "/admin/api/overview", "/admin/api/users"):
+        for path in ("/admin", "/admin/admin.js", "/admin/api/overview", "/admin/api/users",
+                     "/admin/api/reconciliation?" + "tag=1&" * 65):
             assert (await other.get(path, headers=headers)).status_code == 404, path
         r = await other.put("/admin/api/models/gpt-test", json={"values": {"input_price": "0"}},
                             headers={**headers, **ADMIN})

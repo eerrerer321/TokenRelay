@@ -60,6 +60,29 @@ async def test_api_docs_are_not_public(h):
         assert (await h.client.get(path)).status_code == 404, path
 
 
+async def test_web_api_query_limits_and_model_api_isolation(h):
+    token, key = await h.user_with_key()
+    query = "limit=5" + "&tag=a%26b" * 63  # 值裡的 & 經過編碼，重複欄名仍分別計數
+    size = "q=" + "a" * (8192 - 2)
+    for path in ("/api/usage?" + query, "/api/ledger?" + size):
+        assert (await h.client.get(path, headers=auth(token))).status_code == 200
+    for path in ("/api/usage?" + query + "&tag=x", "/api/ledger?" + size + "x"):
+        r = await h.client.get(path, headers=auth(token))
+        assert r.status_code == 400
+        assert "查詢" in r.json()["detail"]
+        assert r.headers["cache-control"] == "no-store"
+    # 仍由原本的模型 API 處理身分及錯誤格式。
+    url = "/v1/models?" + query + "&tag=x"
+    assert (await h.client.get(url, headers=auth(key))).status_code == 200
+    denied = await h.client.get(url)
+    assert denied.status_code == 401 and denied.json()["error"]["code"] == "invalid_api_key"
+
+
+async def test_query_rejected_before_web_body_processing(h):
+    r = await h.client.post("/api/login?" + "x=1&" * 65, content=b"{}", headers={"content-length": "99999999"})
+    assert r.status_code == 400 and "查詢" in r.json()["detail"]
+
+
 async def test_oversized_body_is_rejected_before_it_is_read(h):
     """免 API key 的端點也要有大小上限：不能在整包讀進記憶體之後才檢查欄位。"""
     r = await h.client.post("/api/login", content=b"x" * 1_000_001, headers={"content-type": "application/json"})

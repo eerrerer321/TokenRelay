@@ -8,7 +8,8 @@ from functools import partial
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from starlette.datastructures import MutableHeaders
@@ -29,6 +30,7 @@ for logger_name in ("httpx", "httpcore"):
 log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
+WEB_API_PREFIXES = ("/api/", "/admin/api/")
 
 
 class WebFiles(StaticFiles):
@@ -48,7 +50,7 @@ class PrivateApiResponses:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not scope["path"].startswith(("/api/", "/admin/api/", "/v1/")):
+        if scope["type"] != "http" or not scope["path"].startswith((*WEB_API_PREFIXES, "/v1/")):
             await self.app(scope, receive, send)
             return
 
@@ -60,6 +62,33 @@ class PrivateApiResponses:
             await send(message)
 
         await self.app(scope, receive, send_private)
+
+
+class WebApiQueryLimit:
+    """在 FastAPI 解析參數前限制網頁與後台查詢量。模型轉發沿用原本的協定。"""
+
+    MAX_BYTES = 8 * 1024
+    MAX_FIELDS = 64
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith(WEB_API_PREFIXES):
+            query = scope.get("query_string", b"")
+            # 先限制原始位元組，再按未解碼的 & 計數。重複名稱各算一項，%26 仍屬於值。
+            if len(query) > self.MAX_BYTES or sum(1 for item in query.split(b"&") if item) > self.MAX_FIELDS:
+                # 超限時會早於路由的 Depends 回應，仍須保留後台既有的 404／403 防護。
+                if scope["path"].startswith("/admin/api/"):
+                    try:
+                        await admin.local_only(Request(scope))
+                    except HTTPException as exc:
+                        await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(scope, receive, send)
+                        return
+                detail = f"查詢字串最多 {self.MAX_FIELDS} 項、{self.MAX_BYTES} bytes"
+                await JSONResponse({"detail": detail}, status_code=400)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 class BodySizeLimit:
@@ -186,6 +215,7 @@ def create_app(
     app = FastAPI(title="AI 模型轉發站", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodySizeLimit, limit=settings.max_body_bytes)
+    app.add_middleware(WebApiQueryLimit)
     app.add_middleware(PrivateApiResponses)
     app.add_exception_handler(relay.OpenAIError, relay.openai_error_handler)
     app.include_router(relay.router)

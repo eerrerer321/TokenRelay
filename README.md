@@ -115,7 +115,7 @@ python -m app.cli credit --email 你的email --usd 5 --note 測試 --operation-i
 
 以下網址、模型名均為占位範例，請以「工具設定」產生的內容為準。透過本機密鑰管理工具提供環境變數，避免把金鑰寫進專案或指令。命令列工具可能讀寫檔案、執行指令並傳送專案內容，請先檢查權限。
 
-2026-12-09 的本機測試僅確認 Codex CLI 0.174、Claude Code 2.1.337 當時送出的請求能通過站方檢查並進入轉發流程。實際上游回應、完整工具操作及其他版本的相容性仍須分別驗證。
+2026-12-18 在本機套用「工具設定」產生的參數，以測試金鑰連到轉發站。Codex CLI 0.179.0 經 `/v1/responses`、Claude Code 2.1.351 經 `/v1/messages` 各完成一次串流，兩者都收到模擬上游回傳的指定文字。Claude Code 使用 `--bare`，只提供 Read 工具。這輪未執行工具，正式上游、其他版本及完整工具操作仍須分別驗證。
 
 **Claude Code**：`~/.claude/settings.json`（Windows：`%USERPROFILE%\.claude\settings.json`）加上 `env`：
 

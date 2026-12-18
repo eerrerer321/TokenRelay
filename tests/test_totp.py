@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 from sqlalchemy import select
@@ -38,6 +39,12 @@ def code_for(secret: str, offset: int = 0) -> str:
     return totp.code_at(secret, totp.current_step() + offset)
 
 
+def wrong_code_for(secret: str) -> str:
+    # 000000 也可能是正確的動態碼。預留跨過一次 30 秒邊界的時間。
+    nearby = {code_for(secret, i) for i in range(-totp.WINDOW, totp.WINDOW + 2)}
+    return next(f"{n:06d}" for n in range(len(nearby) + 1) if f"{n:06d}" not in nearby)
+
+
 async def enable_totp(h, token: str) -> tuple[str, list[str], str]:
     r = await h.client.post("/api/2fa/setup", json={"password": PASSWORD}, headers=auth(token))
     assert r.status_code == 200, r.text
@@ -66,7 +73,7 @@ async def test_totp_is_off_until_the_user_confirms_a_code(h):
     assert r.json()["otpauth_uri"].startswith("otpauth://totp/")
     # 只產生了 QR code、還沒確認：登入照舊，不會被半套設定鎖在門外
     assert "token" in await login_first_step(h)
-    bad = await h.client.post("/api/2fa/enable", json={"code": code_for(secret, 5)}, headers=auth(token))
+    bad = await h.client.post("/api/2fa/enable", json={"code": wrong_code_for(secret)}, headers=auth(token))
     assert bad.status_code == 400
     r = await h.client.post("/api/2fa/enable", json={"code": code_for(secret)}, headers=auth(token))
     codes = r.json()["recovery_codes"]
@@ -87,7 +94,7 @@ async def test_login_needs_the_code_and_a_code_works_only_once(h):
     secret, _, enable_code = await enable_totp(h, token)
     first = await login_first_step(h)
     assert first["mfa_required"] is True and "token" not in first
-    wrong = await h.client.post("/api/login/2fa", json={"mfa_token": first["mfa_token"], "code": "000000"})
+    wrong = await h.client.post("/api/login/2fa", json={"mfa_token": first["mfa_token"], "code": wrong_code_for(secret)})
     assert wrong.status_code == 400
     # 開啟時用過的那組碼（同一個 30 秒區間）不能再拿來登入：被旁人看到也不能重放
     reused = await h.client.post("/api/login/2fa", json={"mfa_token": first["mfa_token"], "code": enable_code})
@@ -120,11 +127,12 @@ async def test_guessing_codes_is_locked_even_with_a_correct_code(h):
     token = await h.register_login()
     secret, _, _ = await enable_totp(h, token)
     challenge = (await login_first_step(h))["mfa_token"]
+    wrong = {"mfa_token": challenge, "code": wrong_code_for(secret)}
     for _ in range(4):
-        r = await h.client.post("/api/login/2fa", json={"mfa_token": challenge, "code": "000000"})
+        r = await h.client.post("/api/login/2fa", json=wrong)
         assert r.status_code == 400
     # 第 5 次猜錯：這張待驗證憑證作廢，要重新輸入密碼
-    assert (await h.client.post("/api/login/2fa", json={"mfa_token": challenge, "code": "000000"})).status_code == 400
+    assert (await h.client.post("/api/login/2fa", json=wrong)).status_code == 400
     r = await h.client.post("/api/login/2fa", json={"mfa_token": challenge, "code": code_for(secret, 1)})
     assert r.status_code in (401, 429)
     # 帳號已鎖：就算密碼、驗證碼都對，也要等時間過了才行（換 IP 也一樣，按 email 計數）
@@ -153,7 +161,7 @@ async def test_challenge_expires_and_dies_when_password_changes(h, monkeypatch):
 async def test_disable_needs_password_and_code(h):
     token = await h.register_login()
     secret, codes, _ = await enable_totp(h, token)
-    body = {"password": PASSWORD, "code": "000000"}
+    body = {"password": PASSWORD, "code": wrong_code_for(secret)}
     assert (await h.client.post("/api/2fa/disable", json=body, headers=auth(token))).status_code == 400
     body = {"password": "wrong-password", "code": code_for(secret, 1)}
     assert (await h.client.post("/api/2fa/disable", json=body, headers=auth(token))).status_code == 403
@@ -174,12 +182,33 @@ async def test_password_reset_also_needs_the_second_factor(h):
     body = {"token": reset, "password": "brand-new-pass-1"}
     # 只有信箱裡的連結還不夠
     assert (await h.client.post("/api/password-reset", json=body)).status_code == 400
-    assert (await h.client.post("/api/password-reset", json={**body, "code": "000000"})).status_code == 400
+    assert (await h.client.post("/api/password-reset", json={**body, "code": wrong_code_for(secret)})).status_code == 400
     # 猜錯不會把連結用掉，輸入正確的驗證碼還是能重設
     ok = await h.client.post("/api/password-reset", json={**body, "code": code_for(secret, 1)})
     assert ok.status_code == 204
     first = await login_first_step(h, "brand-new-pass-1")
     assert first["mfa_required"] is True  # 重設密碼不會關掉兩步驟驗證
+
+
+async def test_reset_expiring_while_queued_preserves_recovery_code(h, monkeypatch):
+    token = await h.register_login()
+    _, codes, _ = await enable_totp(h, token)
+    async with h.sm.begin() as s:
+        link = accounts.create_password_reset(s, await s.scalar(select(User.id)))
+    # 初查時尚未過期，等帳號鎖後已超過期限。
+    start = accounts.utcnow()
+    times = iter([start])
+    expired = start + accounts.RESET_TTL + timedelta(seconds=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(accounts, "utcnow", lambda: next(times, expired))
+        r = await h.client.post("/api/password-reset", json={
+            "token": link, "password": "should-not-be-set", "code": codes[0],
+        })
+    assert r.status_code == 400
+    assert (await h.client.get("/api/2fa", headers=auth(token))).json()["recovery_codes_left"] == 10
+    ticket = (await login_first_step(h))["mfa_token"]
+    r = await h.client.post("/api/login/2fa", json={"mfa_token": ticket, "code": codes[0]})
+    assert r.status_code == 200
 
 
 async def test_users_without_totp_reset_and_log_in_as_before(h):
@@ -220,14 +249,12 @@ async def test_setup_limits_errors_and_rejects_non_ascii_digits(h):
 async def test_factor_changes_revoke_other_sessions_and_old_reset_links_but_keep_api_keys(h):
     current, key = await h.user_with_key()
     old = (await login_first_step(h))["token"]
-    await enable_totp(h, current)
+    secret, _, _ = await enable_totp(h, current)
     assert (await h.client.get("/api/me", headers=auth(old))).status_code == 401
     async with h.sm.begin() as s:
         reset = accounts.create_password_reset(s, await s.scalar(select(User.id)))
     challenge = (await login_first_step(h))["mfa_token"]
     assert (await h.client.post("/api/login/2fa", json={"mfa_token": challenge, "code": "１２３４５６"})).status_code == 400
-    async with h.sm() as s:
-        secret = await s.scalar(select(UserTotp.secret))
     body = {"password": PASSWORD, "code": code_for(secret, 1)}
     assert (await h.client.post("/api/2fa/disable", json=body, headers=auth(current))).status_code == 204
     assert (await h.client.get("/api/me", headers=auth(current))).status_code == 200
@@ -248,4 +275,29 @@ async def test_simultaneous_challenges_can_consume_a_recovery_code_only_once(h):
         h.client.post("/api/login/2fa", json={"mfa_token": ticket, "code": codes[0]}) for ticket in tickets
     ))
     assert sorted(r.status_code for r in results) == [200, 400]
+    assert (await h.client.get("/api/2fa", headers=auth(token))).json()["recovery_codes_left"] == 9
+
+
+async def test_one_challenge_cannot_accept_two_distinct_codes(h):
+    token = await h.register_login()
+    _, codes, _ = await enable_totp(h, token)
+    ticket = (await login_first_step(h))["mfa_token"]
+    results = await asyncio.gather(*(
+        h.client.post("/api/login/2fa", json={"mfa_token": ticket, "code": code}) for code in codes[:2]
+    ))
+    assert sorted(r.status_code for r in results) == [200, 401]
+    assert (await h.client.get("/api/2fa", headers=auth(token))).json()["recovery_codes_left"] == 9
+
+
+async def test_only_recent_challenges_survive_and_restart_invalidates_them(h):
+    token = await h.register_login()
+    _, codes, _ = await enable_totp(h, token)
+    tickets = [(await login_first_step(h))["mfa_token"] for _ in range(accounts.MFA_MAX_PENDING + 1)]
+    first = {"mfa_token": tickets[0], "code": codes[0]}
+    assert (await h.client.post("/api/login/2fa", json=first)).status_code == 401
+    newest = {"mfa_token": tickets[-1], "code": codes[0]}
+    assert (await h.client.post("/api/login/2fa", json=newest)).status_code == 200
+    await h.restart()
+    old = {"mfa_token": tickets[-2], "code": codes[1]}
+    assert (await h.client.post("/api/login/2fa", json=old)).status_code == 401
     assert (await h.client.get("/api/2fa", headers=auth(token))).json()["recovery_codes_left"] == 9

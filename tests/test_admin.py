@@ -412,7 +412,10 @@ async def test_owner_can_remove_totp_for_a_user_who_lost_the_phone(ah):
     assert (await c.post(f"/admin/api/users/{user_id}/disable-2fa", headers=ADMIN)).status_code == 204
     assert (await c.get("/admin/api/users")).json()[0]["totp"] is False
     assert (await c.get("/api/me", headers=auth(token))).status_code == 401
-    assert "token" in (await c.post("/api/login", json=login)).json()
+    fresh = (await c.post("/api/login", json=login)).json()["token"]
+    # 後台重送已完成的操作，不能把剛重新登入的使用者再登出一次。
+    assert (await c.post(f"/admin/api/users/{user_id}/disable-2fa", headers=ADMIN)).status_code == 204
+    assert (await c.get("/api/me", headers=auth(fresh))).status_code == 200
     assert (await c.post("/admin/api/users/999/disable-2fa", headers=ADMIN)).status_code == 404
 
 

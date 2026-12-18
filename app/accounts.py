@@ -510,12 +510,11 @@ async def reset_password(body: PasswordResetIn, request: Request):
     check_not_locked(request, ip_key)  # 擋一直猜連結
     password_hash = await anyio.to_thread.run_sync(hash_password, body.password)
     token_hash = sha256_hex(body.token)
-    now = utcnow()
     async with request.app.state.sessionmaker.begin() as session:
         row = (await session.execute(
             select(PasswordReset.id, PasswordReset.user_id)
             .where(PasswordReset.token_hash == token_hash, PasswordReset.used_at.is_(None),
-                   PasswordReset.expires_at > now)
+                   PasswordReset.expires_at > utcnow())
         )).first()
         if row is None:
             guard.record_failure(ip_key)
@@ -525,13 +524,8 @@ async def reset_password(body: PasswordResetIn, request: Request):
         email = (await session.execute(
             select(User.email).where(User.id == row.user_id).with_for_update()
         )).scalar_one_or_none()
-        if email is not None and await totp_enabled(session, row.user_id):
-            # 開了兩步驟驗證：只拿到信箱（重設連結）還不夠，要再加驗證碼，不然信箱被盜就能繞過。
-            # 驗證碼錯時交易回滾，連結不會被用掉；錯的次數照帳號計，換 IP 也不能一直猜。
-            check_not_locked(request, f"email:{email}")
-            if not await consume_second_factor(session, row.user_id, body.code):
-                guard.record_failure(ip_key, f"email:{email}")
-                raise HTTPException(400, "這個帳號開了兩步驟驗證：請輸入 App 上的 6 位數驗證碼或一組備用碼")
+        # 排隊時連結可能過期或被作廢。取得帳號鎖後重新讀取時間，先核對連結再檢查第二步。
+        now = utcnow()
         used = email is not None and (await session.execute(
             update(PasswordReset)
             .where(PasswordReset.id == row.id, PasswordReset.used_at.is_(None), PasswordReset.expires_at > now)
@@ -541,6 +535,12 @@ async def reset_password(body: PasswordResetIn, request: Request):
         if not used:
             guard.record_failure(ip_key)
             raise HTTPException(400, "連結無效、已經用過或已過期，請重新申請")
+        if await totp_enabled(session, row.user_id):
+            # 第二步失敗時整筆交易回滾，連結仍可用。錯誤次數照帳號計算。
+            check_not_locked(request, ip_key, f"email:{email}")
+            if not await consume_second_factor(session, row.user_id, body.code):
+                guard.record_failure(ip_key, f"email:{email}")
+                raise HTTPException(400, "這個帳號開了兩步驟驗證：請輸入 App 上的 6 位數驗證碼或一組備用碼")
         await invalidate_access(session, row.user_id)
         request.app.state.totp_setups.pop(row.user_id, None)
         await session.execute(

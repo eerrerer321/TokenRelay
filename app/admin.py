@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, func, select
 
 from app import config_edit, referrals
-from app.accounts import RESET_TTL, create_password_reset, iso_utc, referral_settings, remove_totp, reset_link
+from app.accounts import RESET_TTL, create_password_reset, iso_utc, referral_settings, remove_totp, reset_link, totp_enabled
 from app.billing import format_usd, usd_to_micro
 from app.chain import RpcError
 from app.config import _MODEL_KEYS, ConfigError, Settings
@@ -421,11 +421,11 @@ async def disable_user_totp(user_id: int, request: Request):
     async with request.app.state.sessionmaker.begin() as session:
         if await session.get(User, user_id, with_for_update=True) is None:
             raise HTTPException(404, "找不到這個使用者")
-        if not await session.scalar(select(UserTotp.enabled_at).where(UserTotp.user_id == user_id)):
+        if not await totp_enabled(session, user_id):
             return
         await remove_totp(session, user_id)
         request.app.state.totp_setups.pop(user_id, None)
-        log.info("站長解除兩步驟驗證，user_id=%s", user_id)
+    log.info("站長解除兩步驟驗證，user_id=%s", user_id)
 
 
 @router.post("/api/users/{user_id}/reset-link")

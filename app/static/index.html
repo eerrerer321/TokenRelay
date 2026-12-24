@@ -350,87 +350,238 @@
   <!-- ============================================================ 工具設定 -->
   <section data-view="setup" class="d-none">
     <h1 class="h4 mb-3">工具設定</h1>
-    <p>
-      到 <a href="#keys">API Key</a> 建立金鑰並妥善保存，完整金鑰只顯示一次。
-      請確認網址是你信任的本站 HTTPS 網址或本機開發站。不要把金鑰貼到第三方測試網站、對話或指令裡。
-      範例依本站開放的格式提供，各工具版本與上游支援的功能可能不同。
-    </p>
-    <div class="row g-2 align-items-center mb-3">
-      <div class="col-auto"><label class="col-form-label" for="setup-model">模型</label></div>
-      <div class="col-auto"><select class="form-select" id="setup-model" disabled></select></div>
-      <div class="col-auto small text-body-secondary" id="setup-model-note" role="status">等待載入模型清單…</div>
+    <p class="setup-lead">選模型、選工具，把指令貼到 PowerShell 執行就完成。還沒有金鑰的話，先到 <a href="#keys">API Key</a> 建立一把。</p>
+
+    <div class="setup-model">
+      <label class="form-label" for="setup-model">使用的模型</label>
+      <select class="form-select" id="setup-model" disabled></select>
+      <div class="small text-body-secondary" id="setup-model-note" role="status">等待載入模型清單…</div>
     </div>
 
     <div id="setup-examples" class="d-none">
-    <div class="card mb-3">
-      <div class="card-body">
-        <h2 class="h5">先測試連線（不扣款）</h2>
-        <p>在自己的電腦開啟 PowerShell（Windows 內建 5.1 或 PowerShell 7 皆可），執行下列指令。等出現提示後再輸入本站金鑰，金鑰不會寫入指令歷史。</p>
-        <div class="d-flex justify-content-end"><button type="button" class="btn btn-outline-secondary btn-sm py-0" data-copy-from="setup-check" disabled>複製指令</button></div>
-        <pre class="bg-body-tertiary border rounded p-2 small" id="setup-check"></pre>
-        <p class="small mb-0"><code>GET /v1/models</code> 只向本站查清單。看到 <code>object</code> 為 <code>list</code> 表示連線與金鑰驗證成功，尚未測到上游推論。
-          401 請檢查金鑰是否正確且未停用，404 請檢查網址是否重複加了 <code>/v1</code>。</p>
-      </div>
+    <div class="setup-tools" role="tablist" aria-label="要設定的工具">
+      <button class="nav-link active" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#setup-pane-opencode" aria-controls="setup-pane-opencode" aria-selected="true">OpenCode</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#setup-pane-hermes" aria-controls="setup-pane-hermes" aria-selected="false" tabindex="-1">Hermes Agent</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#setup-pane-codex" aria-controls="setup-pane-codex" aria-selected="false" tabindex="-1">Codex CLI</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#setup-pane-claude" aria-controls="setup-pane-claude" aria-selected="false" tabindex="-1">Claude Code</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#setup-pane-other" aria-controls="setup-pane-other" aria-selected="false" tabindex="-1">其他工具</button>
     </div>
 
-    <div class="card mb-3">
-      <div class="card-body">
-        <h2 class="h5">其他 OpenAI 相容工具（Chat Completions）</h2>
-        <ul>
-          <li>Base URL：<code id="setup-base"></code>（工具會自動加 <code>/v1</code> 時，移除結尾的 <code>/v1</code>）</li>
-          <li>API Key：在可信任的本機工具金鑰欄位填入本站金鑰，確認請求只送往本站。</li>
-          <li>模型：<code id="setup-model-name"></code></li>
-        </ul>
-        <p class="mb-1"><code>POST /v1/chat/completions</code> 的 JSON 請求內容範例，送出會依用量計費。工具需用 Bearer 金鑰驗證。</p>
-        <div class="d-flex justify-content-end"><button type="button" class="btn btn-outline-secondary btn-sm py-0" data-copy-from="setup-chat" disabled>複製 JSON</button></div>
-        <pre class="bg-body-tertiary border rounded p-2 small mb-0" id="setup-chat"></pre>
+    <div class="card tab-content">
+      <!-- OpenCode -->
+      <div class="card-body tab-pane show active" id="setup-pane-opencode" role="tabpanel" aria-label="OpenCode">
+        <div class="setup-grid">
+          <ol class="steps mb-0">
+            <li>
+              <button class="btn btn-primary" type="button" data-copy-from="setup-opencode-cmd" disabled>複製設定指令</button>
+            </li>
+            <li><strong>貼到 PowerShell 執行</strong>看到提示後再輸入本站金鑰，輸入時不會顯示。</li>
+            <li><strong>重開 OpenCode</strong>桌面版或 CLI 都可以，在模型選單選 Token Relay。</li>
+          </ol>
+          <dl class="setup-facts">
+            <dt>會修改的檔案</dt>
+            <dd><code>%USERPROFILE%\.config\opencode\opencode.jsonc</code>（或 <code>.json</code>）</dd>
+            <dt>金鑰存在</dt>
+            <dd>環境變數 <code>RELAY_API_KEY</code></dd>
+            <dt>其他設定</dt>
+            <dd>會保留，並先備份成 <code>.bak</code></dd>
+          </dl>
+        </div>
+        <div class="setup-more">
+          <details>
+            <summary>查看指令內容</summary>
+            <pre class="bg-body-tertiary" id="setup-opencode-cmd"></pre>
+          </details>
+          <details>
+            <summary>手動設定（macOS／Linux 請用這個）</summary>
+            <p>編輯 <code>~/.config/opencode/opencode.json</code>（或 <code>opencode.jsonc</code>），把 <code>provider.tokenrelay</code> 合併進去，並以環境變數 <code>RELAY_API_KEY</code> 提供本站金鑰。</p>
+            <button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="setup-opencode" disabled>複製 JSON</button>
+            <pre class="bg-body-tertiary" id="setup-opencode"></pre>
+          </details>
+          <details>
+            <summary>遇到問題</summary>
+            <p>原本的 <code>opencode.jsonc</code> 含行尾註解或尾逗號時無法自動解析，指令會中止且不改動原檔，請改用手動設定。</p>
+          </details>
+        </div>
       </div>
-    </div>
 
-    <p>下列命令列工具可能在本機執行指令、讀寫檔案並傳送專案內容。請先確認權限，以本機密鑰管理工具注入環境變數，模型請求會依用量計費。</p>
-    <div class="card mb-3">
-      <div class="card-body">
-        <h2 class="h5">Codex CLI</h2>
-        <div class="alert alert-warning small d-none mb-0" id="setup-codex-unsupported"></div>
+      <!-- Hermes Agent -->
+      <div class="card-body tab-pane" id="setup-pane-hermes" role="tabpanel" aria-label="Hermes Agent">
+        <div class="setup-grid">
+          <ol class="steps mb-0">
+            <li>
+              <button class="btn btn-primary" type="button" data-copy-from="setup-hermes-cmd" disabled>複製設定指令</button>
+            </li>
+            <li><strong>貼到 PowerShell 執行</strong>看到提示後再輸入本站金鑰，輸入時不會顯示。</li>
+            <li><strong>重開 Hermes Agent</strong>預設模型會換成上面選的模型。</li>
+          </ol>
+          <dl class="setup-facts">
+            <dt>會修改的檔案</dt>
+            <dd><code>%USERPROFILE%\.hermes\config.yaml</code></dd>
+            <dt>金鑰存在</dt>
+            <dd><code>%USERPROFILE%\.hermes\.env</code> 的 <code>RELAY_API_KEY</code></dd>
+            <dt>其他設定</dt>
+            <dd>會保留，並先備份成 <code>.bak</code></dd>
+          </dl>
+        </div>
+        <div class="setup-more">
+          <details>
+            <summary>查看指令內容</summary>
+            <pre class="bg-body-tertiary" id="setup-hermes-cmd"></pre>
+          </details>
+          <details>
+            <summary>手動設定（macOS／Linux 請用這個）</summary>
+            <p>編輯 <code>~/.hermes/config.yaml</code>，並在 <code>~/.hermes/.env</code> 加入 <code>RELAY_API_KEY=你的金鑰</code>。</p>
+            <button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="setup-hermes" disabled>複製 YAML</button>
+            <pre class="bg-body-tertiary" id="setup-hermes"></pre>
+          </details>
+          <details>
+            <summary>遇到問題</summary>
+            <ul>
+              <li>金鑰名稱請用 <code>RELAY_API_KEY</code>。<code>OPENAI_API_KEY</code> 會被擋在非官方網域之外。</li>
+              <li>也可以在終端機執行 <code>hermes model</code>，選 Custom endpoint 互動式設定。各版本欄位若有差異，請以該工具文件為準。</li>
+            </ul>
+          </details>
+        </div>
+      </div>
+
+      <!-- Codex CLI -->
+      <div class="card-body tab-pane" id="setup-pane-codex" role="tabpanel" aria-label="Codex CLI">
+        <div class="alert alert-warning d-none mb-0" id="setup-codex-unsupported"></div>
         <div id="setup-codex-steps" class="d-none">
-        <ol class="steps">
-          <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.codex\config.toml</code>，macOS／Linux 是 <code>~/.codex/config.toml</code>。</li>
-          <li class="mt-1">貼上下面這段。檔案裡原本就有 <code>model =</code> 這類開頭的設定的話，改成這裡的值；
-            <code>[model_providers.relay]</code> 那段放在檔案最後。
-            <div class="d-flex justify-content-end"><button class="btn btn-outline-secondary btn-sm py-0" type="button" data-copy-from="setup-codex" disabled>複製</button></div>
-            <pre class="bg-body-tertiary border rounded p-2 small mb-0" id="setup-codex"></pre>
-          </li>
-          <li class="mt-2">以環境變數 <code>RELAY_API_KEY</code> 提供本站金鑰，在專案資料夾執行 <code>codex</code>。</li>
-        </ol>
-        <div class="small text-body-secondary">
-          <code>web_search = "disabled"</code>：本站不提供上游代為執行的網頁搜尋，關掉才不會出錯。
+        <div class="setup-grid">
+          <ol class="steps mb-0">
+            <li>
+              <button class="btn btn-primary" type="button" data-copy-from="setup-codex-cmd" disabled>複製設定指令</button>
+            </li>
+            <li><strong>貼到 PowerShell 執行</strong>看到提示後再輸入本站金鑰，輸入時不會顯示。</li>
+            <li><strong>開新視窗執行 <code>codex</code></strong>在你的專案資料夾裡執行。</li>
+          </ol>
+          <dl class="setup-facts">
+            <dt>會修改的檔案</dt>
+            <dd><code>%USERPROFILE%\.codex\config.toml</code></dd>
+            <dt>金鑰存在</dt>
+            <dd>環境變數 <code>RELAY_API_KEY</code></dd>
+            <dt>其他設定</dt>
+            <dd>會保留，並先備份成 <code>.bak</code></dd>
+            <dt>網頁搜尋</dt>
+            <dd>會關閉，本站不提供</dd>
+          </dl>
         </div>
+        <div class="setup-more">
+          <details>
+            <summary>查看指令內容</summary>
+            <pre class="bg-body-tertiary" id="setup-codex-cmd"></pre>
+          </details>
+          <details>
+            <summary>手動設定（macOS／Linux 請用這個）</summary>
+            <ol>
+              <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.codex\config.toml</code>，macOS／Linux 是 <code>~/.codex/config.toml</code>。</li>
+              <li>貼上下面這段。檔案裡原本就有 <code>model =</code> 這類開頭的設定的話，改成這裡的值；<code>[model_providers.relay]</code> 那段放在檔案最後。</li>
+              <li>以環境變數 <code>RELAY_API_KEY</code> 提供本站金鑰，在專案資料夾執行 <code>codex</code>。</li>
+            </ol>
+            <button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="setup-codex" disabled>複製 TOML</button>
+            <pre class="bg-body-tertiary" id="setup-codex"></pre>
+          </details>
+        </div>
+        </div>
+      </div>
+
+      <!-- Claude Code -->
+      <div class="card-body tab-pane" id="setup-pane-claude" role="tabpanel" aria-label="Claude Code">
+        <div class="alert alert-warning d-none mb-0" id="setup-claude-unsupported"></div>
+        <div id="setup-claude-steps" class="d-none">
+        <div class="setup-grid">
+          <ol class="steps mb-0">
+            <li>
+              <button class="btn btn-primary" type="button" data-copy-from="setup-claude-cmd" disabled>複製設定指令</button>
+            </li>
+            <li><strong>貼到 PowerShell 執行</strong>看到提示後再輸入本站金鑰，輸入時不會顯示。</li>
+            <li><strong>開新視窗執行 <code>claude</code></strong>在你的專案資料夾裡執行。</li>
+          </ol>
+          <dl class="setup-facts">
+            <dt>會修改的檔案</dt>
+            <dd><code>%USERPROFILE%\.claude\settings.json</code> 的 <code>env</code></dd>
+            <dt>金鑰存在</dt>
+            <dd>環境變數 <code>ANTHROPIC_AUTH_TOKEN</code></dd>
+            <dt>其他設定</dt>
+            <dd>會保留，並先備份成 <code>.bak</code></dd>
+            <dt>網頁搜尋</dt>
+            <dd>WebSearch 不能用，本站不提供</dd>
+          </dl>
+        </div>
+        <div class="setup-more">
+          <details>
+            <summary>查看指令內容</summary>
+            <pre class="bg-body-tertiary" id="setup-claude-cmd"></pre>
+          </details>
+          <details>
+            <summary>手動設定（macOS／Linux 請用這個）</summary>
+            <ol>
+              <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.claude\settings.json</code>，macOS／Linux 是 <code>~/.claude/settings.json</code>。</li>
+              <li>貼上下面這段。檔案裡原本就有其他設定的話，只把 <code>"env"</code> 內的欄位合併進去。</li>
+              <li>確認 <code>ANTHROPIC_BASE_URL</code> 是本站根網址（不加 <code>/v1</code>），以環境變數 <code>ANTHROPIC_AUTH_TOKEN</code> 提供本站金鑰，再執行 <code>claude</code>。</li>
+            </ol>
+            <button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="setup-claude" disabled>複製 JSON</button>
+            <pre class="bg-body-tertiary" id="setup-claude"></pre>
+          </details>
+          <details>
+            <summary>遇到問題</summary>
+            <ul>
+              <li>400 錯誤，訊息提到 <code>thinking</code>：在 <code>"env"</code> 裡加 <code>"CLAUDE_CODE_DISABLE_THINKING": "1"</code>。</li>
+              <li>訊息是 <code>Extra inputs are not permitted</code>：在 <code>"env"</code> 裡加 <code>"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1"</code>。</li>
+              <li>背景小工作平常會交給 haiku、sonnet 等模型，這份設定全部指到你選的同一個模型，並以 <code>ENABLE_TOOL_SEARCH</code> 關閉工具搜尋。</li>
+            </ul>
+          </details>
+        </div>
+        </div>
+      </div>
+
+      <!-- 其他 OpenAI 相容工具 -->
+      <div class="card-body tab-pane" id="setup-pane-other" role="tabpanel" aria-label="其他工具">
+        <p>支援 OpenAI 相容格式（Chat Completions）的工具，在它的設定頁填這三項：</p>
+        <dl class="setup-fields">
+          <dt>Base URL</dt>
+          <dd><code id="setup-base"></code><button type="button" class="btn btn-outline-secondary btn-sm" data-copy-from="setup-base" aria-label="複製 Base URL" disabled>複製</button></dd>
+          <dt>模型</dt>
+          <dd><code id="setup-model-name"></code><button type="button" class="btn btn-outline-secondary btn-sm" data-copy-from="setup-model-name" aria-label="複製模型名稱" disabled>複製</button></dd>
+          <dt>API Key</dt>
+          <dd>你在本站建立的金鑰</dd>
+        </dl>
+        <div class="setup-more">
+          <details>
+            <summary>查看請求範例</summary>
+            <p><code>POST /v1/chat/completions</code> 的 JSON 內容，以 Bearer 金鑰驗證。送出會依用量計費。</p>
+            <button type="button" class="btn btn-outline-secondary btn-sm" data-copy-from="setup-chat" disabled>複製 JSON</button>
+            <pre class="bg-body-tertiary" id="setup-chat"></pre>
+          </details>
+          <details>
+            <summary>遇到問題</summary>
+            <p>出現 404 時，多半是工具會自動加 <code>/v1</code>，請把 Base URL 結尾的 <code>/v1</code> 移除。</p>
+          </details>
         </div>
       </div>
     </div>
 
-    <div class="card mb-3">
-      <div class="card-body">
-        <h2 class="h5">Claude Code</h2>
-        <div class="alert alert-warning small d-none mb-0" id="setup-claude-unsupported"></div>
-        <div id="setup-claude-steps" class="d-none">
-        <ol class="steps">
-          <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.claude\settings.json</code>，macOS／Linux 是 <code>~/.claude/settings.json</code>。</li>
-          <li class="mt-1">貼上下面這段。檔案裡原本就有其他設定的話，只把 <code>"env"</code> 內的欄位合併進去。
-            <div class="d-flex justify-content-end"><button class="btn btn-outline-secondary btn-sm py-0" type="button" data-copy-from="setup-claude" disabled>複製</button></div>
-            <pre class="bg-body-tertiary border rounded p-2 small mb-0" id="setup-claude"></pre>
-          </li>
-          <li class="mt-2">確認 <code>ANTHROPIC_BASE_URL</code> 是本站根網址（不加 <code>/v1</code>），以環境變數 <code>ANTHROPIC_AUTH_TOKEN</code> 提供本站金鑰，再執行 <code>claude</code>。</li>
-        </ol>
-        <ul class="small text-body-secondary mb-0">
-          <li>Claude Code 平常會把背景小工作交給 haiku、sonnet 等不同模型，這裡全部指到同一個模型。</li>
-          <li><code>ENABLE_TOOL_SEARCH</code> 關閉工具搜尋。本站也不提供上游代為執行的網頁搜尋（WebSearch）。</li>
-          <li>出現 400 錯誤、訊息提到 <code>thinking</code>：在 <code>"env"</code> 裡加 <code>"CLAUDE_CODE_DISABLE_THINKING": "1"</code>。
-            訊息是 <code>Extra inputs are not permitted</code>：加 <code>"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1"</code>。</li>
-        </ul>
-        </div>
+    <div class="setup-check">
+      <div>
+        <h2 class="h6 mb-1">測試連線（不扣款）</h2>
+        <p class="mb-0">確認網址和金鑰都正確。貼到 PowerShell 執行，看到 <code>object</code> 是 <code>list</code> 就成功了。</p>
       </div>
+      <button type="button" class="btn btn-outline-secondary" data-copy-from="setup-check" disabled>複製測試指令</button>
+      <details>
+        <summary>查看指令與錯誤代碼</summary>
+        <ul>
+          <li>401：金鑰不正確或已停用。</li>
+          <li>404：網址可能重複加了 <code>/v1</code>。</li>
+          <li>這個測試只向本站查模型清單（<code>GET /v1/models</code>），不會測到模型能否回覆。</li>
+          <li>Windows 內建的 PowerShell 5.1 和 PowerShell 7 都能用。</li>
+        </ul>
+        <pre class="bg-body-tertiary" id="setup-check"></pre>
+      </details>
     </div>
+
+    <p class="setup-safety">金鑰只在自己電腦的提示或工具設定裡輸入，不要貼到第三方網站或對話，並確認網址是你信任的本站。這些工具可能執行指令、讀寫檔案並傳送專案內容，使用前請確認權限；模型請求依用量計費。</p>
     </div>
   </section>
 

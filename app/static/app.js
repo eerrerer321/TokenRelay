@@ -453,7 +453,7 @@ function renderSetup(status = "") {
   $("setup-model-name").textContent = model?.name || "";
   const checkUrl = location.origin.replaceAll("'", "''") + "/v1/models";
   $("setup-check").textContent = model
-    ? `Invoke-RestMethod -Method Get -Uri '${checkUrl}' -NoProxy -MaximumRedirection 0${local ? " -AllowUnencryptedAuthentication" : ""} -Authentication Bearer -Token (Read-Host '本站 API Key' -AsSecureString)`
+    ? `$k = Read-Host '本站 API Key' -AsSecureString; $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($k); try { Invoke-RestMethod -Method Get -Uri '${checkUrl}' -MaximumRedirection 0 -Headers @{ Authorization = "Bearer $([Runtime.InteropServices.Marshal]::PtrToStringAuto($p))" } } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p); $k = $null }`
     : "";
   $("setup-chat").textContent = model ? JSON.stringify({
     model: model.name, messages: [{ role: "user", content: "你好" }], max_tokens: 16,

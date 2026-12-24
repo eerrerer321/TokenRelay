@@ -25,6 +25,7 @@ from app.config import ModelConfig, Settings, UpstreamConfig
 from app.models import ApiKey
 from app.security import sha256_hex
 from app.settlement import SettlementIntent, persist_settlement_intent, sanitize_request_id
+from app.upstream_keys import KEY_REJECTED
 
 log = logging.getLogger("relay")
 router = APIRouter(prefix="/v1", tags=["轉發（OpenAI 相容）"])
@@ -56,6 +57,10 @@ MAX_TOKEN_FIELDS = ("max_tokens", "max_completion_tokens")
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # 這些上游錯誤是「請求本身有問題」，把（遮蔽過的）原因告訴使用者；其他錯誤一律改成通用訊息
 CLIENT_ERROR_STATUS = {400, 404, 413, 422}
+# 上游的錯誤原文可能寫出供應商名稱、網址或站方的帳號編號：只寫進站方紀錄，使用者看到的是這段固定文字
+UPSTREAM_REJECTED_MESSAGE = "上游拒絕這個請求，請檢查內容長度、參數和訊息格式；仍有問題請聯絡站長"
+# 免費上游回這些，多半只是「這個請求」不合（例如內容超過免費模型的 context），不必讓所有人都停用免費上游
+FREE_REQUEST_ERRORS = {400, 413, 422}
 # 上游前面的閘道（例如 Cloudflare 的 524）等太久先回逾時，後面的模型可能照樣跑完、照樣收費。
 # 當下無法知道上游有沒有扣錢 → 保留預扣，站長對照上游帳單後在原用量結案
 GATEWAY_TIMEOUT_STATUS = {504, 524}
@@ -548,24 +553,10 @@ class RelayJob:
         self.reserve = budget_reserve if budget_reserve is not None else hold
         self.api = api
         self._cost = cost
-        self.upstream_key = upstream.api_key
-        # 網址格式、附加標頭在讀設定檔時就驗證過（UpstreamConfig），這裡建立請求不會因為它們失敗。
-        # 附加標頭先放，站方自己的驗證標頭後放（設定檔也禁止寫這些名稱）
-        self.headers = {**upstream.headers, "Content-Type": "application/json"}
-        if upstream.session_header:
-            client_value = auth.request_headers.get(upstream.session_header, "")
-            self.headers[upstream.session_header] = upstream_session_id(auth, client_value)
-        if api.anthropic:
-            self.url = upstream.anthropic_base_url.rstrip("/") + api.path
-            # 不轉送使用者的 anthropic-beta 標頭：beta 功能可能改變計費（例如更長的 context 價格不同）
-            self.headers["anthropic-version"] = ANTHROPIC_VERSION
-            if upstream.anthropic_auth == "bearer":
-                self.headers["Authorization"] = f"Bearer {upstream.api_key}"
-            else:
-                self.headers["x-api-key"] = upstream.api_key
-        else:
-            self.url = upstream.base_url.rstrip("/") + api.path
-            self.headers["Authorization"] = f"Bearer {upstream.api_key}"
+        self.key_pool = state.upstream_keys
+        self.upstream_key = ""  # 這次實際用的那把；送出前才從共用池挑（見 _open_with_pool）
+        self.free = False  # 這次是不是由免費上游回答
+        self._use_upstream(upstream)
         self.settled = False
         self.db_settled = False
         self.intent_persisted = False
@@ -573,6 +564,21 @@ class RelayJob:
         self.manual_review_required = False
         self.upstream_request_id: str | None = None
         self.upstream_reported: dict = {}  # 上游在用量裡附的成本欄位（已從回應拿掉，只給收益試算用）
+
+    def _use_upstream(self, upstream: UpstreamConfig) -> None:
+        self.upstream = upstream
+        # 網址格式、附加標頭在讀設定檔時就驗證過（UpstreamConfig），這裡建立請求不會因為它們失敗。
+        # 附加標頭先放，站方自己的驗證標頭後放（設定檔也禁止寫這些名稱）
+        self.headers = {**upstream.headers, "Content-Type": "application/json"}
+        if upstream.session_header:
+            client_value = self.auth.request_headers.get(upstream.session_header, "")
+            self.headers[upstream.session_header] = upstream_session_id(self.auth, client_value)
+        if self.api.anthropic:
+            self.url = upstream.anthropic_base_url.rstrip("/") + self.api.path
+            # 不轉送使用者的 anthropic-beta 標頭：beta 功能可能改變計費（例如更長的 context 價格不同）
+            self.headers["anthropic-version"] = ANTHROPIC_VERSION
+        else:
+            self.url = upstream.base_url.rstrip("/") + self.api.path
 
     def cost(self, usage: Usage) -> int:
         if self._cost is not None:  # 例如圖片按張數計費
@@ -591,6 +597,8 @@ class RelayJob:
         allowance = reported_usd_to_micro(opencode.get("allowance")) if isinstance(opencode, dict) else None
         if cost is not None:
             return cost, False, allowance
+        if self.free:
+            return 0, False, allowance
         model = self.model
         if usage is None:
             return None, None, allowance
@@ -607,7 +615,7 @@ class RelayJob:
         return estimate, True, allowance
 
     def sanitize(self, text: str) -> str:
-        """上游的錯誤訊息可能夾帶站方的 key 或類似 key 的字串，轉給使用者前先遮掉。"""
+        """上游的錯誤訊息可能夾帶站方的 key 或類似 key 的字串，寫進站方紀錄前先遮掉。"""
         if self.upstream_key:  # 空字串的 key（不需要 key 的本機上游）用 replace 會在每個字元之間插入遮蔽字樣
             text = text.replace(self.upstream_key, "[已遮蔽]")
         return KEY_LIKE.sub("sk-***", text)[:300]
@@ -658,6 +666,8 @@ class RelayJob:
                     "upstream_cost_estimated": estimated,
                     "upstream_allowance": allowance,
                 }
+                if self.free:
+                    settle_kwargs["upstream"] = self.upstream.name
                 if self.upstream_request_id is not None:
                     settle_kwargs["request_id"] = self.upstream_request_id
                 for attempt in range(1, self.SETTLE_ATTEMPTS + 1):
@@ -730,12 +740,16 @@ class RelayJob:
             raise OpenAIError(504, "上游處理逾時：上游可能已經產生費用，這次保留預扣；站長確認上游沒收費會退回",
                               "upstream_timeout", "api_error")
         await self.finish(0, "upstream_error", upstream_status=status)
-        log.warning("上游回應 HTTP %s（model=%s）", status, self.model.name)
+        if status in CLIENT_ERROR_STATUS:
+            # %r：原文裡的換行會跳脫，不能偽造出另一行紀錄
+            log.warning("上游回應 HTTP %s（model=%s，用量 #%s）：%r", status, self.model.name, self.usage_id,
+                        self.sanitize(upstream_error_message(content)))
+        else:
+            log.warning("上游回應 HTTP %s（model=%s）", status, self.model.name)
         if not self.db_settled:
             suffix = "（預扣退款尚待補結算）" if self.intent_persisted else "（結算寫入失敗，已轉人工複核，預扣暫保留）"
             if status in CLIENT_ERROR_STATUS:
-                message = self.sanitize(upstream_error_message(content))
-                raise OpenAIError(status, f"上游拒絕這個請求：{message}{suffix}", "upstream_rejected")
+                raise OpenAIError(status, f"{UPSTREAM_REJECTED_MESSAGE}{suffix}", "upstream_rejected")
             if status == 429:
                 raise OpenAIError(429, f"上游忙碌或額度受限，請稍後再試{suffix}",
                                   "upstream_rate_limited", "rate_limit_error")
@@ -743,8 +757,7 @@ class RelayJob:
                 raise OpenAIError(502, f"上游驗證失敗，請通知站長{suffix}", "upstream_auth_error", "api_error")
             raise OpenAIError(502, f"上游錯誤（HTTP {status}）{suffix}", "upstream_error", "api_error")
         if status in CLIENT_ERROR_STATUS:
-            message = self.sanitize(upstream_error_message(content))
-            raise OpenAIError(status, f"上游拒絕這個請求：{message}", "upstream_rejected")
+            raise OpenAIError(status, UPSTREAM_REJECTED_MESSAGE, "upstream_rejected")
         if status == 429:
             raise OpenAIError(429, "上游忙碌或額度受限，請稍後再試", "upstream_rate_limited", "rate_limit_error")
         if status in (401, 403):
@@ -752,14 +765,98 @@ class RelayJob:
         raise OpenAIError(502, f"上游錯誤（HTTP {status}），這次不收費", "upstream_error", "api_error")
 
     async def _open(self) -> httpx.Response:
-        """送出請求並拿到上游的狀態碼與標頭，內文還沒讀。"""
-        request = self.http.build_request("POST", self.url, content=self.content, headers=self.headers)
-        try:
-            resp = await self.http.send(request, stream=True)
-        except httpx.HTTPError as exc:
-            await self._send_failed(exc)
+        """送出請求並拿到上游的狀態碼與標頭，內文還沒讀。有設定免費上游就先試，不行才走付費上游。"""
+        resp = await self._open_free()
+        if resp is None:
+            try:
+                resp = await self._open_with_pool(self.content)
+            except httpx.HTTPError as exc:
+                await self._send_failed(exc)
         self.upstream_request_id = sanitize_request_id(resp.headers.get("x-request-id"), self.upstream_key)
         return resp
+
+    async def _open_free(self) -> httpx.Response | None:
+        """先試免費上游；不能用就回 None，改走付費上游。
+
+        免費上游不收站方錢，所以跟付費上游不同：任何失敗都可以改送，不會重複付費。
+        只在還沒收到內容時切換；已經開始串流才出錯，不能再從頭送一次給使用者。
+        """
+        free = self.settings.upstreams.get(self.model.free_upstream)
+        if free is None or self.key_pool.paused(free.name):
+            return None
+        if (self.api.anthropic and not free.anthropic_base_url) or (self.api.path == "/responses" and not free.responses):
+            return None  # 免費上游沒有這種格式的入口
+        paid = self.upstream
+        self._use_upstream(free)
+        try:
+            resp = await self._open_with_pool(self._free_content())
+            if resp.status_code < 400:
+                if not await self._is_json_error(resp):
+                    self.free = True
+                    return resp
+                self.key_pool.pause(free.name)
+            elif resp.status_code not in FREE_REQUEST_ERRORS:
+                self.key_pool.pause(free.name, resp.headers.get("retry-after"))
+            await resp.aclose()
+        except httpx.HTTPError as exc:
+            log.warning("免費上游 %s 連線失敗（%s）", free.name, type(exc).__name__)
+            self.key_pool.pause(free.name)
+        finally:
+            if not self.free:
+                self._use_upstream(paid)
+        return None
+
+    def _free_content(self) -> bytes:
+        body = json.loads(self.content)
+        body["model"] = self.model.free_upstream_model
+        limit = self.model.free_max_output_tokens
+        for name in (*MAX_TOKEN_FIELDS, "max_output_tokens"):
+            if limit and name in body:
+                body[name] = min(body[name], limit)
+        return encode_upstream_body(body)
+
+    @staticmethod
+    async def _is_json_error(resp: httpx.Response) -> bool:
+        """HTTP 200 但內容是錯誤。讀過的內容會留在 resp 裡，後面照常再讀一次。"""
+        if "application/json" not in resp.headers.get("content-type", "").lower():
+            return False
+        try:
+            data = json.loads(await resp.aread())
+        except ValueError:
+            return True
+        return not isinstance(data, dict) or is_error_payload(data)
+
+    async def _open_with_pool(self, content: bytes) -> httpx.Response:
+        """上游有多把 key 時，這把被拒絕（驗證失敗、額度或流量受限）就換下一把重送；全部被拒絕才回傳最後的錯誤。
+
+        其他錯誤（逾時、5xx）不換 key 重送：上游可能已經開始處理，重送會重複收費。
+        """
+        tried: set[str] = set()
+        denied: list[str] = []
+        key = self.key_pool.pick(self.upstream, self.auth.user_id)
+        while True:
+            self.upstream_key = key
+            resp = await self._send(key, content)
+            if resp.status_code not in KEY_REJECTED:
+                self.key_pool.accepted(self.upstream, self.auth.user_id, key, denied)
+                return resp
+            tried.add(key)
+            if resp.status_code == 429:
+                self.key_pool.rate_limited(self.upstream, key, resp.headers.get("retry-after"))
+            else:
+                denied.append(key)
+            key = self.key_pool.pick(self.upstream, self.auth.user_id, frozenset(tried))
+            if key is None:
+                return resp
+            await resp.aclose()
+
+    async def _send(self, key: str, content: bytes) -> httpx.Response:
+        if self.api.anthropic and self.upstream.anthropic_auth == "x-api-key":
+            key_header = {"x-api-key": key}
+        else:
+            key_header = {"Authorization": f"Bearer {key}"}
+        request = self.http.build_request("POST", self.url, content=content, headers={**self.headers, **key_header})
+        return await self.http.send(request, stream=True)
 
     async def _fail_from_error_response(self, resp: httpx.Response) -> NoReturn:
         try:

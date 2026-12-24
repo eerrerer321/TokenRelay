@@ -293,9 +293,11 @@ async def settle(
     request_id: str | None = None,
     referral_rate_bp: int = 0,
     referral_monthly_cap_micro: int | None = None,
+    upstream: str | None = None,
 ) -> bool:
     """結算一筆預扣：最多扣到 hold（絕不透支，超出預扣時狀態改記為 over_hold），退回 hold - effective_cost。
 
+    upstream：實際服務的上游跟預扣時記的不同（改由免費上游回答）才給。
     保證只會結算一次；upstream_* 獨立保存真實供應商花費，不影響客戶端實扣金額（cost_micro）。
     """
     if cost < 0:
@@ -327,6 +329,7 @@ async def settle(
                 upstream_cost_estimated=upstream_cost_estimated,
                 upstream_allowance_micro=upstream_allowance,
                 settled_at=utcnow(),
+                **({"upstream": upstream} if upstream else {}),
             )
             .execution_options(synchronize_session=False)
         )

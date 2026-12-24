@@ -242,8 +242,8 @@ async def upstream_models(name: str, request: Request):
     if upstream is None:
         raise HTTPException(404, "找不到這個上游")
     headers = dict(upstream.headers)  # 例如上游要求的 User-Agent
-    if upstream.api_key:
-        headers["Authorization"] = f"Bearer {upstream.api_key}"
+    if upstream.keys[0]:
+        headers["Authorization"] = f"Bearer {upstream.keys[0]}"
     try:
         resp = await state.http.get(upstream.base_url.rstrip("/") + "/models", headers=headers, timeout=20)
     except httpx.TimeoutException:

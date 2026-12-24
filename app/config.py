@@ -65,6 +65,8 @@ class UpstreamConfig(BaseModel):
     name: str
     base_url: str  # 例：https://api.deepseek.com/v1
     api_key: str = ""  # 不需要 key 的本機上游可以留空
+    # 同一個上游的其他訂閱帳號：設定檔裡的 api_key_2、api_key_3…（名稱 → key），跟 api_key 組成共用池
+    extra_keys: dict[str, str] = Field(default={}, repr=False)
     responses: bool = False  # 上游有 OpenAI 的 /responses（Codex CLI 用）才開
     # 上游的 Anthropic 格式入口（Claude Code 用的 /v1/messages），例如 https://api.deepseek.com/anthropic；留空 = 不支援
     anthropic_base_url: str = ""
@@ -74,6 +76,27 @@ class UpstreamConfig(BaseModel):
     headers: dict[str, str] = {}
     # 上游要「對話 ID」時填標頭名稱（例如 opencode Go 的 x-opencode-session）；留空 = 不送
     session_header: str = ""
+
+    @property
+    def keys(self) -> list[str]:
+        """共用池裡的所有 key，照設定檔編號排序。至少有一個（不需要 key 的上游是空字串）。"""
+        return [key for key in (self.api_key, *self.extra_keys.values()) if key] or [""]
+
+    def key_label(self, key: str) -> str:
+        """給紀錄檔用的名稱（例如 api_key_2），不能把 key 本身寫進紀錄。"""
+        return next((name for name, value in self.extra_keys.items() if value == key), "api_key")
+
+    @model_validator(mode="after")
+    def _check_key_pool(self) -> "UpstreamConfig":
+        seen: dict[str, str] = {}
+        for name, key in {"api_key": self.api_key, **self.extra_keys}.items():
+            # 訊息只寫名稱，不能把 key 印出來
+            if not HEADER_VALUE_RE.match(key) or " " in key:
+                raise ValueError(f"{name}：key 不能有空白或中文（註解請另外寫一行）")
+            if key and key in seen:
+                raise ValueError(f"{name} 跟 {seen[key]} 是同一把 key")
+            seen[key] = name
+        return self
 
     @field_validator("headers", mode="before")
     @classmethod
@@ -157,6 +180,10 @@ class ModelConfig(BaseModel):
     # false = 純聊天：上游不支援工具呼叫（例如本機 OpenCode 轉接層）。帶 tools 的請求在扣款前就擋下，
     # 客戶端模型清單也會標示，工具設定頁（Codex、Claude Code）不列出
     tools: bool = True
+    # 免費優先：先送這個免費上游，不行（額度用完、出錯、不支援這種格式）才走上面的 upstream。留空 = 不用
+    free_upstream: str = ""
+    free_upstream_model: str = ""
+    free_max_output_tokens: int | None = Field(default=None, gt=0)  # 免費模型的輸出上限比較小時填，超過就壓到這個數
 
     @field_validator("cached_input_price_micro")
     @classmethod
@@ -166,6 +193,16 @@ class ModelConfig(BaseModel):
         if value is not None and input_price is not None and value > input_price:
             raise ValueError("不可高於 input_price")
         return value
+
+    @model_validator(mode="after")
+    def _check_free_route(self) -> "ModelConfig":
+        if bool(self.free_upstream) != bool(self.free_upstream_model):
+            raise ValueError("free_upstream 和 free_upstream_model 要一起填")
+        if self.free_max_output_tokens and not self.free_upstream:
+            raise ValueError("free_max_output_tokens：要先填 free_upstream")
+        if self.free_upstream and self.kind != "chat":
+            raise ValueError("free_upstream：只支援對話模型（kind = chat）")
+        return self
 
     @model_validator(mode="after")
     def _check_required_prices(self) -> "ModelConfig":
@@ -306,6 +343,9 @@ class Settings(BaseModel):
             if model.upstream not in self.upstreams:
                 raise ValueError(f"模型 {model.name} 指定的上游 {model.upstream} 不存在"
                                  f"（要有一個 [upstream:{model.upstream}] 區段）")
+            if model.free_upstream and model.free_upstream not in self.upstreams:
+                raise ValueError(f"模型 {model.name} 指定的免費上游 {model.free_upstream} 不存在"
+                                 f"（要有一個 [upstream:{model.free_upstream}] 區段）")
         return self
 
     @model_validator(mode="after")
@@ -413,10 +453,11 @@ _FIELD_TO_KEY = {field: (section, key) for section, keys in _SECTION_FIELDS.item
 _TOKEN_KEYS = {"contract", "decimals"}
 _UPSTREAM_KEYS = {"base_url", "api_key", "responses", "anthropic_base_url", "anthropic_auth", "headers",
                   "session_header"}
+_EXTRA_KEY_RE = re.compile(r"^api_key_([2-9]|[1-9][0-9])$")  # 共用池：api_key_2 到 api_key_99
 _PRICE_KEYS = ("input_price", "output_price", "cached_input_price", "image_price",
                "cost_input_price", "cost_output_price", "cost_cached_input_price", "cost_image_price")
 _MODEL_KEYS = {"upstream", "upstream_model", *_PRICE_KEYS, "max_output_tokens", "max_tokens_field", "image_tokens",
-               "enabled", "kind", "tools"}
+               "enabled", "kind", "tools", "free_upstream", "free_upstream_model", "free_max_output_tokens"}
 _MODEL_KEY_NAMES = {f"{key}_micro": key for key in _PRICE_KEYS}
 
 
@@ -483,8 +524,11 @@ def parse_config(parser: configparser.ConfigParser, source: str = "config.ini") 
             values = _read_section(parser, section, _TOKEN_KEYS, source)
             tokens[name.upper()] = _build(TokenConfig, section, source, symbol=name.upper(), **values)
         elif colon and name and kind == "upstream":
-            values = _read_section(parser, section, _UPSTREAM_KEYS, source)
-            upstreams[name] = _build(UpstreamConfig, section, source, name=name, **values)
+            pool = sorted((key for key in parser[section] if _EXTRA_KEY_RE.match(key)),
+                          key=lambda key: int(key.rpartition("_")[2]))
+            values = _read_section(parser, section, _UPSTREAM_KEYS | set(pool), source)
+            extra_keys = {key: values.pop(key) for key in pool if key in values}
+            upstreams[name] = _build(UpstreamConfig, section, source, name=name, extra_keys=extra_keys, **values)
         elif colon and name and kind == "model":
             values = _read_section(parser, section, _MODEL_KEYS, source)
             for key in _PRICE_KEYS:

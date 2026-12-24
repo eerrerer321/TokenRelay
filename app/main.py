@@ -22,6 +22,8 @@ from app.db import create_tables, make_engine, make_sessionmaker
 from app.instance_lock import instance_lock
 from app.mailer import smtp_send
 from app.security import WEB_SECURITY_HEADERS, LoginGuard
+from app.settlement import database_key, recovery_dir
+from app.upstream_keys import UpstreamKeyPool
 
 
 def _omit_access_query(record: logging.LogRecord) -> bool:
@@ -198,6 +200,8 @@ def create_app(
         if recovered:
             log.warning("已處理 %s 筆遺留預扣，請至後台核對未結案項目", recovered)
         state.limiter = ConcurrencyLimiter(settings.max_concurrent_per_user)
+        state.upstream_keys = UpstreamKeyPool(
+            recovery_dir(state.sessionmaker).parent / f"upstream_keys-{database_key(state.sessionmaker)}.json")
         state.login_guard = LoginGuard(settings.login_max_failures, settings.login_lock_minutes * 60)
         state.mfa_challenges = {}  # 密碼已對、等待兩步驟驗證碼的登入（見 accounts.start_mfa_challenge）
         state.totp_setups = {}  # 尚未確認的 QR code 只留在本程序，重啟後重新設定

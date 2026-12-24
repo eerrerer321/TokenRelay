@@ -15,7 +15,7 @@ from app.billing import TOOLS_MARGIN_TOKENS, HoldRejected, calc_cost, estimate_h
 from app.config import ModelConfig, UpstreamConfig
 from app.db import taiwan_day_start, utcnow
 from app.models import ApiKey, UsageLog
-from app.relay import encode_upstream_body, prepare_upstream_body
+from app.relay import UPSTREAM_REJECTED_MESSAGE, encode_upstream_body, prepare_upstream_body
 from tests.conftest import auth
 from tests.fakes import UPSTREAM_SECRET
 
@@ -644,13 +644,16 @@ async def test_upstream_auth_error_is_masked_and_refunded(h, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_upstream_request_error_reason_is_shown_but_sanitized(h, stream):
+async def test_upstream_request_error_reason_is_only_logged(h, stream, caplog):
     key = await setup_user(h)
     h.upstream.mode = "error400"
     r = await post_chat(h, key, chat_body(stream=stream))
     assert r.status_code == 400
-    assert "context too long" in r.text
-    assert UPSTREAM_SECRET not in r.text
+    # 原文可能透露供應商或站方帳號：使用者只看到固定文字，站方紀錄留原因但不留 key
+    assert r.json()["error"]["message"] == UPSTREAM_REJECTED_MESSAGE
+    assert "context too long" not in r.text
+    assert "context too long" in caplog.text
+    assert UPSTREAM_SECRET not in r.text + caplog.text
     assert await h.balance() == CREDIT
 
 

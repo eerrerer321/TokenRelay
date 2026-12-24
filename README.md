@@ -51,6 +51,15 @@ Copy-Item config.example.ini config.ini
 - 如果上游是 OpenRouter，它可能因為 `tools`、`response_format` 改選較貴的供應商；售價要抓最貴的那家（見攻防清單 B）。
 - 上游有特別要求時（opencode Go 是一個例子，`config.example.ini` 裡有整段範例）：
   - `headers`：每個請求固定附加的標頭，寫成一行 JSON，例如 `{"User-Agent": "my-relay/1.0"}`。驗證用的標頭（`Authorization`、`x-api-key` 等）由站方自己設定，不能寫在這裡。
+  - `api_key_2`、`api_key_3`…：同一個上游有多個訂閱時，把其他 key 依序填在 `api_key` 下面，組成共用池。
+    - 每位使用者固定用同一把，24 小時內有用過就一直沿用，重啟也不會換；超過 24 小時沒用才重新分配給使用者最少的那把。
+    - 上游回 401、402、403、429 時換下一把重送，只收一次費，之後固定用新的那把。逾時和 5xx 不換 key 重送，避免上游重複收費。
+    - 換 key 會寫進紀錄檔，只寫 `api_key_2` 這類名稱，不寫 key 本身。
+  - 免費優先：在 `[model:...]` 填 `free_upstream`、`free_upstream_model`（範例在 `config.example.ini`），對話請求會先送免費上游，不行才走 `upstream`。
+    - 額度用完、連不上或出錯時，免費上游會先休息（照上游的 `Retry-After`，沒給就 10 分鐘），這段期間所有使用者直接走付費上游。400、413、422 只有該請求改走付費。
+    - 免費上游沒有的格式（`/v1/responses`、`/v1/messages`）直接走付費上游。串流開始後才出錯不會切換。
+    - 對使用者的售價不變，只收一次費；收益試算會把這些請求列在免費上游，進價記 0。
+    - 免費上游沒回報快取命中時，使用者的輸入會全部照 `input_price` 收，長對話可能比走付費上游貴。
   - `anthropic_auth = bearer`：上游的 Anthropic 入口要用 `Authorization: Bearer` 帶 key（預設是 Anthropic 官方的 `x-api-key`）。
   - `session_header`：上游要「對話 ID」時填標頭名稱（例如 `x-opencode-session`）。使用者的工具有帶同名標頭就沿用，但會先混入使用者 ID 再雜湊，不同使用者不會撞在一起，原始值也不會送到上游；沒帶就每把 key 固定一個。Claude Code、Codex 各自的原生對話標頭**不會**轉送。
 - 設定檔打錯字（名稱、區段、數值格式）會在啟動時直接報錯，並指出是哪個區段的哪個名稱。改完設定要重啟伺服器才會生效。

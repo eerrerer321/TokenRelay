@@ -14,12 +14,13 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from starlette.datastructures import MutableHeaders
 
-from app import accounts, admin, apis, deposits, exchange_rate, relay
+from app import accounts, admin, apis, deposits, exchange_rate, model_efforts, relay
 from app.billing import ConcurrencyLimiter, settle_abandoned_holds
 from app.chain import ChainWatcher
 from app.config import CONFIG_PATH, Settings, load_settings
 from app.db import create_tables, make_engine, make_sessionmaker
 from app.exchange_rate import ExchangeRate
+from app.model_efforts import ModelEfforts
 from app.instance_lock import instance_lock
 from app.mailer import smtp_send
 from app.security import WEB_SECURITY_HEADERS, LoginGuard
@@ -215,6 +216,7 @@ def create_app(
             transport=upstream_transport, timeout=httpx.Timeout(settings.upstream_timeout_seconds, connect=10)
         )
         state.exchange_rate = ExchangeRate(state.http)
+        state.model_efforts = ModelEfforts(state.http)
         rpc_http = httpx.AsyncClient(transport=rpc_transport, timeout=20)
         state.watcher = ChainWatcher(settings, state.sessionmaker, rpc_http) if settings.chain_enabled else None
         task = asyncio.create_task(state.watcher.run_forever()) if state.watcher and start_watcher else None
@@ -240,6 +242,7 @@ def create_app(
     app.include_router(accounts.router)
     app.include_router(deposits.router)
     app.include_router(exchange_rate.router)
+    app.include_router(model_efforts.router)
     app.include_router(admin.router)
 
     @app.get("/health", tags=["系統"])

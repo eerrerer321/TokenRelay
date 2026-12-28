@@ -105,7 +105,7 @@ python -m app.cli credit --email 你的email --usd 5 --note 測試 --operation-i
 
 登入「工具設定」，選擇本站列出的對話模型。OpenAI 相容工具的 Base URL 與 Codex CLI 的 `base_url` 通常填 `https://你的站台/v1`（本機為 `http://127.0.0.1:8000/v1`）。會自行補 `/v1` 的工具及 Claude Code 的 `ANTHROPIC_BASE_URL` 填站台根網址，確認最後的請求路徑只有一個 `/v1`。請使用本站發的金鑰，僅在可信任的本機工具中設定，確認目的地為本站。
 
-「工具設定」依登入後的 `/api/models` 選擇範例。所有 `kind=chat` 模型都有 Chat Completions 的 JSON 請求範例。純聊天模型（`tools=false`）請關閉代理模式，不送 `tools`。Codex CLI 範例需要 `tools` 和 `responses` 都為真，Claude Code 範例需要 `tools` 和 `messages` 都為真。請勿僅憑 `/v1/models` 中出現模型名稱就推斷工具相容性。
+「工具設定」依登入後的 `/api/models` 選擇範例。所有 `kind=chat` 模型都有 Chat Completions 的 JSON 請求範例。純聊天模型（`tools=false`）請關閉代理模式，不送 `tools`。Codex CLI 範例需要 `tools` 和 `responses` 都為真，Claude Code 範例需要 `tools` 和 `messages` 都為真。請勿僅憑 `/v1/models` 中出現模型名稱就推斷工具相容性。 OpenCode 範例的思考程度由站方每天從公開的 models.dev 依上游網址與模型名稱查得（`app/model_efforts.py`），查不到就不寫。
 
 ## 其他 API：Claude Code、Codex CLI、embeddings、圖片、語音
 

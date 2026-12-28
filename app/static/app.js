@@ -433,7 +433,13 @@ function psWriteUtf8NoBom(pathExpr, contentExpr) {
   return `[IO.File]::WriteAllText(${pathExpr}, ${contentExpr}, (New-Object Text.UTF8Encoding($false)))`;
 }
 
-function opencodeConfig(model) {
+// OpenCode 不認得自訂模型時會套通用的 low／medium／high；知道模型真正支援哪些就明列出來
+function opencodeModel(model, efforts) {
+  return { name: model, ...(efforts?.length
+    ? { variants: Object.fromEntries(efforts.map((e) => [e, { reasoningEffort: e }])) } : {}) };
+}
+
+function opencodeConfig(model, efforts) {
   return JSON.stringify({
     $schema: "https://opencode.ai/config.json",
     provider: {
@@ -445,14 +451,14 @@ function opencodeConfig(model) {
           apiKey: "{env:RELAY_API_KEY}",
         },
         models: {
-          [model]: { name: model },
+          [model]: opencodeModel(model, efforts),
         },
       },
     },
   }, null, 2);
 }
 
-function opencodeInstallScript(model) {
+function opencodeInstallScript(model, efforts) {
   const baseUrl = location.origin + "/v1";
   return [
     "& {",
@@ -476,7 +482,7 @@ function opencodeInstallScript(model) {
     "    npm = '@ai-sdk/openai-compatible'",
     "    name = 'Token Relay'",
     `    options = [PSCustomObject]@{ baseURL = ${psQuote(baseUrl)}; apiKey = '{env:RELAY_API_KEY}' }`,
-    `    models = [PSCustomObject]@{ ${psQuote(model)} = [PSCustomObject]@{ name = ${psQuote(model)} } }`,
+    `    models = [PSCustomObject]@{ ${psQuote(model)} = (${psQuote(JSON.stringify(opencodeModel(model, efforts)))} | ConvertFrom-Json) }`,
     "  }",
     "  $cfg.provider | Add-Member -NotePropertyName 'tokenrelay' -NotePropertyValue $entry -Force",
     // 改寫後註解會消失，所以備份檔名帶時間：重跑時不會蓋掉最初那份
@@ -623,8 +629,8 @@ function renderSetup(status = "") {
   $("setup-chat").textContent = model ? JSON.stringify({
     model: model.name, messages: [{ role: "user", content: "你好" }], max_tokens: 16,
   }, null, 2) : "";
-  $("setup-opencode-cmd").textContent = model ? opencodeInstallScript(model.name) : "";
-  $("setup-opencode").textContent = model ? opencodeConfig(model.name) : "";
+  $("setup-opencode-cmd").textContent = model ? opencodeInstallScript(model.name, model.efforts) : "";
+  $("setup-opencode").textContent = model ? opencodeConfig(model.name, model.efforts) : "";
   $("setup-hermes-cmd").textContent = model ? hermesInstallScript(model.name) : "";
   $("setup-hermes").textContent = model ? hermesConfig() : "";
   $("setup-hermes-run").textContent = model ? hermesRun(model.name) : "";
@@ -652,9 +658,11 @@ async function loadSetup() {
   select.replaceChildren();
   renderSetup("正在載入模型清單…");
   try {
-    const rows = await api("/api/models");
+    // 思考程度抓不到就不寫，工具會用自己的預設
+    const [rows, efforts] = await Promise.all([api("/api/models"), api("/api/model-efforts").catch(() => ({}))]);
     if (request !== setupRequest) return;
-    setupModels = rows.filter((m) => m.kind === "chat" && typeof m.name === "string" && m.name.trim());
+    setupModels = rows.filter((m) => m.kind === "chat" && typeof m.name === "string" && m.name.trim())
+      .map((m) => ({ ...m, efforts: efforts[m.name] }));
   } catch (err) {
     if (request !== setupRequest) return;
     renderSetup("模型清單載入失敗，請重新整理後再試。");

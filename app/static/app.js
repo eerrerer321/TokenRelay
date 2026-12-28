@@ -479,7 +479,8 @@ function opencodeInstallScript(model) {
     `    models = [PSCustomObject]@{ ${psQuote(model)} = [PSCustomObject]@{ name = ${psQuote(model)} } }`,
     "  }",
     "  $cfg.provider | Add-Member -NotePropertyName 'tokenrelay' -NotePropertyValue $entry -Force",
-    "  if (Test-Path $file) { Copy-Item -LiteralPath $file -Destination \"$file.bak\" -Force; Write-Host \"已備份：$file.bak\" }",
+    // 改寫後註解會消失，所以備份檔名帶時間：重跑時不會蓋掉最初那份
+    "  if (Test-Path $file) { $bak = \"$file.$(Get-Date -Format yyyyMMdd-HHmmss).bak\"; Copy-Item -LiteralPath $file -Destination $bak -Force; Write-Host \"已備份：$bak\" }",
     `  ${psWriteUtf8NoBom("$file", "($cfg | ConvertTo-Json -Depth 20) + [Environment]::NewLine")}`,
     "  [Environment]::SetEnvironmentVariable('RELAY_API_KEY', $apiKey, 'User')",
     "  $env:RELAY_API_KEY = $apiKey; $apiKey = $null",
@@ -488,12 +489,8 @@ function opencodeInstallScript(model) {
   ].join("\n");
 }
 
-function hermesConfig(model) {
+function hermesConfig() {
   return [
-    "model:",
-    `  default: ${JSON.stringify(model)}`,
-    '  provider: "tokenrelay"',
-    "",
     "providers:",
     "  tokenrelay:",
     `    base_url: ${JSON.stringify(location.origin + "/v1")}`,
@@ -502,59 +499,34 @@ function hermesConfig(model) {
   ].join("\n");
 }
 
+const hermesRun = (model) => `hermes -m ${model} --provider tokenrelay`;
+
 function hermesInstallScript(model) {
-  const baseUrl = location.origin + "/v1";
-  const yamlModel = JSON.stringify(model);
-  const yamlBase = JSON.stringify(baseUrl);
+  // 用 hermes 自己的指令改 config.yaml，只新增供應商，不動已經設好的預設模型
+  const set = (key, value) => [
+    `  hermes config set providers.tokenrelay.${key} ${psQuote(value)} | Out-Null`,
+    "  if ($LASTEXITCODE -ne 0) { throw 'hermes config set 失敗，請展開下方手動設定。' }",
+  ];
   return [
     "& {",
     "  $ErrorActionPreference = 'Stop'",
+    "  if (-not (Get-Command hermes -ErrorAction SilentlyContinue)) { throw '找不到 hermes 指令，請先安裝 Hermes Agent 再開新視窗執行（未修改任何檔案）。' }",
     ...psReadKeyLines(),
-    "  $dir = Join-Path $env:USERPROFILE '.hermes'",
+    "  $dir = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:LOCALAPPDATA 'hermes' }",
     "  New-Item -ItemType Directory -Force -Path $dir | Out-Null",
+    "  foreach ($f in 'config.yaml', '.env') { $p = Join-Path $dir $f; if (Test-Path $p) { Copy-Item -LiteralPath $p -Destination \"$p.bak\" -Force; Write-Host \"已備份：$p.bak\" } }",
     "  $envFile = Join-Path $dir '.env'",
     "  $envLines = if (Test-Path $envFile) { @([IO.File]::ReadAllLines($envFile, [Text.Encoding]::UTF8)) } else { @() }",
-    "  $envOut = New-Object Collections.Generic.List[string]",
-    "  $keySet = $false",
-    "  foreach ($line in $envLines) {",
-    "    if ($line -match '^\\s*RELAY_API_KEY\\s*=') { $envOut.Add(\"RELAY_API_KEY=$apiKey\"); $keySet = $true } else { $envOut.Add($line) }",
-    "  }",
-    "  if (-not $keySet) { $envOut.Add(\"RELAY_API_KEY=$apiKey\") }",
-    "  if (Test-Path $envFile) { Copy-Item -LiteralPath $envFile -Destination \"$envFile.bak\" -Force; Write-Host \"已備份：$envFile.bak\" }",
+    "  $envOut = @($envLines | Where-Object { $_ -notmatch '^\\s*RELAY_API_KEY\\s*=' }) + \"RELAY_API_KEY=$apiKey\"",
     `  ${psWriteUtf8NoBom("$envFile", "($envOut -join [Environment]::NewLine) + [Environment]::NewLine")}`,
     "  $apiKey = $null",
-    "  $cfgFile = Join-Path $dir 'config.yaml'",
-    "  $lines = if (Test-Path $cfgFile) { @([IO.File]::ReadAllLines($cfgFile, [Text.Encoding]::UTF8)) } else { @() }",
-    "  $out = New-Object Collections.Generic.List[string]",
-    "  $sec = ''; $skipProv = $false; $hasModel = $false; $mDef = $false; $mProv = $false; $hasProviders = $false; $pDone = $false",
-    `  $provBlock = @('  tokenrelay:', ${psQuote("    base_url: " + yamlBase)}, '    key_env: "RELAY_API_KEY"', '    transport: "chat_completions"')`,
-    "  for ($i = 0; $i -lt $lines.Count; $i++) {",
-    "    $line = $lines[$i]",
-    "    if ($line -match '^([A-Za-z0-9_]+):\\s*$') {",
-    `      if ($sec -eq 'model') { if (-not $mDef) { $out.Add(${psQuote("  default: " + yamlModel)}) }; if (-not $mProv) { $out.Add('  provider: "tokenrelay"') } }`,
-    "      if ($sec -eq 'providers' -and -not $pDone) { foreach ($pl in $provBlock) { $out.Add($pl) }; $pDone = $true }",
-    "      $sec = $Matches[1]; $skipProv = $false",
-    "      if ($sec -eq 'model') { $hasModel = $true }",
-    "      if ($sec -eq 'providers') { $hasProviders = $true }",
-    "      $out.Add($line); continue",
-    "    }",
-    "    if ($sec -eq 'model') {",
-    `      if ($line -match '^  default:') { $out.Add(${psQuote("  default: " + yamlModel)}); $mDef = $true; continue }`,
-    "      if ($line -match '^  provider:') { $out.Add('  provider: \"tokenrelay\"'); $mProv = $true; continue }",
-    "    }",
-    "    if ($sec -eq 'providers') {",
-    "      if ($line -match '^  tokenrelay:\\s*$') { foreach ($pl in $provBlock) { $out.Add($pl) }; $skipProv = $true; $pDone = $true; continue }",
-    "      if ($skipProv) { if ($line -match '^    ' -or $line.Trim() -eq '') { continue } else { $skipProv = $false } }",
-    "    }",
-    "    $out.Add($line)",
-    "  }",
-    `  if ($sec -eq 'model') { if (-not $mDef) { $out.Add(${psQuote("  default: " + yamlModel)}) }; if (-not $mProv) { $out.Add('  provider: "tokenrelay"') } }`,
-    "  if ($sec -eq 'providers' -and -not $pDone) { foreach ($pl in $provBlock) { $out.Add($pl) }; $pDone = $true }",
-    `  if (-not $hasModel) { if ($out.Count -gt 0 -and $out[$out.Count-1] -ne '') { $out.Add('') }; $out.Add('model:'); $out.Add(${psQuote("  default: " + yamlModel)}); $out.Add('  provider: "tokenrelay"') }`,
-    "  if (-not $hasProviders) { if ($out.Count -gt 0 -and $out[$out.Count-1] -ne '') { $out.Add('') }; $out.Add('providers:'); foreach ($pl in $provBlock) { $out.Add($pl) } }",
-    "  if (Test-Path $cfgFile) { Copy-Item -LiteralPath $cfgFile -Destination \"$cfgFile.bak\" -Force; Write-Host \"已備份：$cfgFile.bak\" }",
-    `  ${psWriteUtf8NoBom("$cfgFile", "($out -join [Environment]::NewLine) + [Environment]::NewLine")}`,
-    "  Write-Host \"完成！已更新 $cfgFile 與 $envFile。請重開 Hermes Agent。\" -ForegroundColor Green",
+    ...set("base_url", location.origin + "/v1"),
+    ...set("key_env", "RELAY_API_KEY"),
+    ...set("transport", "chat_completions"),
+    // 全新安裝還沒選過模型時，hermes 會先跳設定精靈；只有這種情況才設成預設
+    "  $ErrorActionPreference = 'Continue'; hermes config get model.default 2>$null | Out-Null",
+    `  if ($LASTEXITCODE -ne 0) { hermes config set model.provider tokenrelay | Out-Null; hermes config set model.default ${psQuote(model)} | Out-Null }`,
+    `  Write-Host ('完成！已更新 ' + $dir + ' 的 config.yaml 與 .env。請執行 ' + ${psQuote(hermesRun(model))}) -ForegroundColor Green`,
     "}",
   ].join("\n");
 }
@@ -593,10 +565,11 @@ function codexInstallScript(model) {
   ].join("\n");
 }
 
-function claudeConfig(model) {
+function claudeConfig(model, token = "貼上本站金鑰") {
   return JSON.stringify({
     env: {
       ANTHROPIC_BASE_URL: location.origin, // Claude Code 會自己接 /v1/messages
+      ANTHROPIC_AUTH_TOKEN: token,
       ANTHROPIC_MODEL: model,
       ANTHROPIC_DEFAULT_OPUS_MODEL: model,
       ANTHROPIC_DEFAULT_SONNET_MODEL: model,
@@ -611,36 +584,20 @@ function claudeConfig(model) {
 }
 
 function claudeInstallScript(model) {
-  const envEntries = {
-    ANTHROPIC_BASE_URL: location.origin,
-    ANTHROPIC_MODEL: model,
-    ANTHROPIC_DEFAULT_OPUS_MODEL: model,
-    ANTHROPIC_DEFAULT_SONNET_MODEL: model,
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
-    CLAUDE_CODE_SUBAGENT_MODEL: model,
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-    ENABLE_TOOL_SEARCH: "false",
-  };
+  // 寫成獨立檔案，用 --settings 指定才套用。金鑰也放在這個檔案：設成全域環境變數的話，
+  // 直接執行 claude 會改用這把金鑰，蓋掉使用者原本的 Claude 登入
+  const lines = claudeConfig(model, "__RELAY_KEY__").split("\n").map(psQuote).join(", ");
   return [
     "& {",
     "  $ErrorActionPreference = 'Stop'",
     ...psReadKeyLines(),
     "  $dir = Join-Path $env:USERPROFILE '.claude'",
     "  New-Item -ItemType Directory -Force -Path $dir | Out-Null",
-    "  $file = Join-Path $dir 'settings.json'",
-    "  if (Test-Path $file) {",
-    "    $raw = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)",
-    "    try { $cfg = $raw | ConvertFrom-Json } catch { throw \"無法解析 $file，未修改任何檔案，請展開下方手動設定。\" }",
-    "  } else { $cfg = [PSCustomObject]@{} }",
-    "  if (-not $cfg.PSObject.Properties['env'] -or -not $cfg.env) {",
-    "    $cfg | Add-Member -NotePropertyName 'env' -NotePropertyValue ([PSCustomObject]@{}) -Force",
-    "  }",
-    ...Object.entries(envEntries).map(([k, v]) => `  $cfg.env | Add-Member -NotePropertyName ${psQuote(k)} -NotePropertyValue ${psQuote(v)} -Force`),
-    "  if (Test-Path $file) { Copy-Item -LiteralPath $file -Destination \"$file.bak\" -Force; Write-Host \"已備份：$file.bak\" }",
-    `  ${psWriteUtf8NoBom("$file", "($cfg | ConvertTo-Json -Depth 20) + [Environment]::NewLine")}`,
-    "  [Environment]::SetEnvironmentVariable('ANTHROPIC_AUTH_TOKEN', $apiKey, 'User')",
-    "  $env:ANTHROPIC_AUTH_TOKEN = $apiKey; $apiKey = $null",
-    "  Write-Host \"完成！已更新 $file 並儲存使用者環境變數 ANTHROPIC_AUTH_TOKEN。請開新視窗執行 claude。\" -ForegroundColor Green",
+    "  $file = Join-Path $dir 'relay-settings.json'",
+    `  $out = (@(${lines}) -join [Environment]::NewLine).Replace('"__RELAY_KEY__"', (ConvertTo-Json $apiKey))`,
+    `  ${psWriteUtf8NoBom("$file", "$out + [Environment]::NewLine")}`,
+    "  $apiKey = $null; $out = $null",
+    "  Write-Host \"完成！已建立 $file。請執行 claude --settings `\"$file`\"\" -ForegroundColor Green",
     "}",
   ].join("\n");
 }
@@ -669,7 +626,8 @@ function renderSetup(status = "") {
   $("setup-opencode-cmd").textContent = model ? opencodeInstallScript(model.name) : "";
   $("setup-opencode").textContent = model ? opencodeConfig(model.name) : "";
   $("setup-hermes-cmd").textContent = model ? hermesInstallScript(model.name) : "";
-  $("setup-hermes").textContent = model ? hermesConfig(model.name) : "";
+  $("setup-hermes").textContent = model ? hermesConfig() : "";
+  $("setup-hermes-run").textContent = model ? hermesRun(model.name) : "";
   $("setup-codex-cmd").textContent = codex ? codexInstallScript(model.name) : "";
   $("setup-codex").textContent = codex ? codexConfig(model.name) : "";
   $("setup-claude-cmd").textContent = claude ? claudeInstallScript(model.name) : "";

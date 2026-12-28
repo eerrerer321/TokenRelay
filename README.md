@@ -126,12 +126,13 @@ python -m app.cli credit --email 你的email --usd 5 --note 測試 --operation-i
 
 2026-12-18 在本機套用「工具設定」產生的參數，以測試金鑰連到轉發站。Codex CLI 0.179.0 經 `/v1/responses`、Claude Code 2.1.351 經 `/v1/messages` 各完成一次串流，兩者都收到模擬上游回傳的指定文字。Claude Code 使用 `--bare`，只提供 Read 工具。這輪未執行工具，正式上游、其他版本及完整工具操作仍須分別驗證。
 
-**Claude Code**：`~/.claude/settings.json`（Windows：`%USERPROFILE%\.claude\settings.json`）加上 `env`：
+**Claude Code**：建立獨立的 `~/.claude/relay-settings.json`（Windows：`%USERPROFILE%\.claude\relay-settings.json`），用 `claude --settings ~/.claude/relay-settings.json` 啟動。不要寫進 `settings.json` 或把 `ANTHROPIC_AUTH_TOKEN` 設成全域環境變數，否則原本的 Claude 登入會被蓋掉：
 
 ```json
 {
   "env": {
     "ANTHROPIC_BASE_URL": "https://relay.example.com",
+    "ANTHROPIC_AUTH_TOKEN": "YOUR_RELAY_KEY",
     "ANTHROPIC_MODEL": "YOUR_MESSAGES_MODEL",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "YOUR_MESSAGES_MODEL",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "YOUR_MESSAGES_MODEL",
@@ -143,7 +144,7 @@ python -m app.cli credit --email 你的email --usd 5 --note 測試 --operation-i
 }
 ```
 
-- Claude Code 會自己在後面接 `/v1/messages`，所以網址**不要**加 `/v1`。核對網址後，以環境變數 `ANTHROPIC_AUTH_TOKEN` 提供本站金鑰（Bearer 驗證）。
+- Claude Code 會自己在後面接 `/v1/messages`，所以網址**不要**加 `/v1`。核對網址後，在這個檔案的 `ANTHROPIC_AUTH_TOKEN` 填本站金鑰（Bearer 驗證），檔案勿分享或提交到 Git。
 - 背景小任務、子代理會用 haiku／sonnet 等別名，全部指到站方有開放的模型，不然那些請求會收到「模型不存在」。
 - 設定 `ENABLE_TOOL_SEARCH=false` 可避免工具搜尋加入本站不支援的 `defer_loading`。
 - `cache_control`、`context_management`、`service_tier: "auto"` 會被站方拿掉（前者避免上游收「寫入快取」的較高費用，後者要 beta 標頭才能用）；`anthropic-beta` 標頭不轉送；上游代執行的工具（web search、code execution）、PDF 文件、`speed: "fast"`（兩倍價）會被拒絕，所以 Claude Code 內建的 WebSearch 不能用。

@@ -390,7 +390,7 @@
             <dt>金鑰存在</dt>
             <dd>環境變數 <code>RELAY_API_KEY</code></dd>
             <dt>其他設定</dt>
-            <dd>會保留，並先備份成 <code>.bak</code></dd>
+            <dd>會保留，但檔案裡的註解會消失；原檔會先備份成 <code>.bak</code></dd>
           </dl>
         </div>
         <div class="setup-more">
@@ -419,13 +419,13 @@
               <button class="btn btn-primary" type="button" data-copy-from="setup-hermes-cmd" disabled>複製設定指令</button>
             </li>
             <li><strong>貼到 PowerShell 執行</strong>看到提示後再輸入本站金鑰，輸入時不會顯示。</li>
-            <li><strong>重開 Hermes Agent</strong>預設模型會換成上面選的模型。</li>
+            <li><strong>開新視窗執行 <code id="setup-hermes-run"></code></strong>直接執行 <code>hermes</code> 仍是你原本的模型。</li>
           </ol>
           <dl class="setup-facts">
             <dt>會修改的檔案</dt>
-            <dd><code>%USERPROFILE%\.hermes\config.yaml</code></dd>
+            <dd><code>%LOCALAPPDATA%\hermes\config.yaml</code></dd>
             <dt>金鑰存在</dt>
-            <dd><code>%USERPROFILE%\.hermes\.env</code> 的 <code>RELAY_API_KEY</code></dd>
+            <dd><code>%LOCALAPPDATA%\hermes\.env</code> 的 <code>RELAY_API_KEY</code></dd>
             <dt>其他設定</dt>
             <dd>會保留，並先備份成 <code>.bak</code></dd>
           </dl>
@@ -437,7 +437,7 @@
           </details>
           <details>
             <summary>手動設定（macOS／Linux 請用這個）</summary>
-            <p>編輯 <code>~/.hermes/config.yaml</code>，並在 <code>~/.hermes/.env</code> 加入 <code>RELAY_API_KEY=你的金鑰</code>。</p>
+            <p>編輯 <code>~/.hermes/config.yaml</code>，把 <code>providers.tokenrelay</code> 合併進去，並在 <code>~/.hermes/.env</code> 加入 <code>RELAY_API_KEY=你的金鑰</code>。</p>
             <button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="setup-hermes" disabled>複製 YAML</button>
             <pre class="bg-body-tertiary" id="setup-hermes"></pre>
           </details>
@@ -445,6 +445,7 @@
             <summary>遇到問題</summary>
             <ul>
               <li>金鑰名稱請用 <code>RELAY_API_KEY</code>。<code>OPENAI_API_KEY</code> 會被擋在非官方網域之外。</li>
+              <li>想把本站設為 Hermes 的預設：執行 <code>hermes config set model.provider tokenrelay</code>，再用 <code>hermes config set model.default 模型名稱</code>。</li>
               <li>也可以在終端機執行 <code>hermes model</code>，選 Custom endpoint 互動式設定。各版本欄位若有差異，請以該工具文件為準。</li>
             </ul>
           </details>
@@ -505,15 +506,15 @@
               <button class="btn btn-primary" type="button" data-copy-from="setup-claude-cmd" disabled>複製設定指令</button>
             </li>
             <li><strong>貼到 PowerShell 執行</strong>看到提示後再輸入本站金鑰，輸入時不會顯示。</li>
-            <li><strong>開新視窗執行 <code>claude</code></strong>在你的專案資料夾裡執行。</li>
+            <li><strong>執行 <code>claude --settings "$env:USERPROFILE\.claude\relay-settings.json"</code></strong>在你的專案資料夾裡執行。直接執行 <code>claude</code> 仍是你原本的登入。</li>
           </ol>
           <dl class="setup-facts">
-            <dt>會修改的檔案</dt>
-            <dd><code>%USERPROFILE%\.claude\settings.json</code> 的 <code>env</code></dd>
+            <dt>會建立的檔案</dt>
+            <dd><code>%USERPROFILE%\.claude\relay-settings.json</code></dd>
             <dt>金鑰存在</dt>
-            <dd>環境變數 <code>ANTHROPIC_AUTH_TOKEN</code></dd>
-            <dt>其他設定</dt>
-            <dd>會保留，並先備份成 <code>.bak</code></dd>
+            <dd>同一個檔案裡，請勿分享或提交到 Git</dd>
+            <dt>原本的 Claude 登入</dt>
+            <dd>不受影響，不會改到 <code>settings.json</code></dd>
             <dt>網頁搜尋</dt>
             <dd>WebSearch 不能用，本站不提供</dd>
           </dl>
@@ -526,9 +527,9 @@
           <details>
             <summary>手動設定（macOS／Linux 請用這個）</summary>
             <ol>
-              <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.claude\settings.json</code>，macOS／Linux 是 <code>~/.claude/settings.json</code>。</li>
-              <li>貼上下面這段。檔案裡原本就有其他設定的話，只把 <code>"env"</code> 內的欄位合併進去。</li>
-              <li>確認 <code>ANTHROPIC_BASE_URL</code> 是本站根網址（不加 <code>/v1</code>），以環境變數 <code>ANTHROPIC_AUTH_TOKEN</code> 提供本站金鑰，再執行 <code>claude</code>。</li>
+              <li>新建一個檔案：Windows 是 <code>%USERPROFILE%\.claude\relay-settings.json</code>，macOS／Linux 是 <code>~/.claude/relay-settings.json</code>。不用改原本的 <code>settings.json</code>。</li>
+              <li>貼上下面這段，把 <code>ANTHROPIC_AUTH_TOKEN</code> 換成本站金鑰。</li>
+              <li>確認 <code>ANTHROPIC_BASE_URL</code> 是本站根網址（不加 <code>/v1</code>），再執行 <code>claude --settings ~/.claude/relay-settings.json</code>。</li>
             </ol>
             <button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="setup-claude" disabled>複製 JSON</button>
             <pre class="bg-body-tertiary" id="setup-claude"></pre>

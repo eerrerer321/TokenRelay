@@ -219,9 +219,14 @@
 
     <!-- ============================================================ 使用者 -->
     <section class="tab-pane fade" id="tab-users" role="tabpanel">
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+        <input class="form-control w-auto" id="user-search" type="search" placeholder="用 email 搜尋"
+               aria-label="用 email 搜尋使用者" autocomplete="off">
+        <span class="small text-body-secondary" id="user-count" role="status"></span>
+      </div>
       <div class="table-responsive">
         <table class="table table-sm align-middle">
-          <thead><tr><th>#</th><th>Email</th><th class="text-end">餘額（美元）</th><th>註冊時間</th><th></th></tr></thead>
+          <thead><tr><th>#</th><th>Email</th><th>推薦人</th><th class="text-end">餘額（美元）</th><th>註冊時間</th><th></th></tr></thead>
           <tbody id="user-list"></tbody>
         </table>
       </div>

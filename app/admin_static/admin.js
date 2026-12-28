@@ -401,13 +401,24 @@ function clearPendingCredit() {
 
 let pendingCreditOp = loadPendingCredit();
 
+let allUsers = [];
+
 async function loadUsers() {
-  const users = await api("/admin/api/users");
+  allUsers = await api("/admin/api/users");
+  renderUsers();
+}
+
+/** 名單一次全部載入，搜尋只在網頁上篩選；調整餘額後重新載入也會保留搜尋字。 */
+function renderUsers() {
+  const keyword = $("user-search").value.trim().toLowerCase();
+  const users = allUsers.filter((u) => u.email.toLowerCase().includes(keyword));
+  $("user-count").textContent = keyword ? `符合 ${users.length} 位，共 ${allUsers.length} 位` : `共 ${allUsers.length} 位`;
   const tbody = $("user-list");
-  if (!users.length) return emptyRow(tbody, 5, "還沒有使用者");
+  if (!users.length) return emptyRow(tbody, 6, allUsers.length ? "找不到符合的 email" : "還沒有使用者");
   tbody.replaceChildren(...users.map((u) => el("tr", {},
     el("td", {}, u.id),
     el("td", {}, u.email, u.totp ? el("span", { class: "badge text-bg-success ms-1" }, "2FA") : null),
+    el("td", {}, u.inviter_email || "—"),
     el("td", { class: "text-end font-monospace" }, trimPrice(u.balance_usd) || "0"),
     el("td", { class: "small" }, fmtTime(u.created_at)),
     el("td", { class: "text-end text-nowrap" },
@@ -419,6 +430,8 @@ async function loadUsers() {
         "調整餘額")),
   )));
 }
+
+$("user-search").addEventListener("input", renderUsers);
 
 /** 使用者手機遺失、備用碼也用完時，幫他解除兩步驟驗證。按之前請先用其他管道確認是本人。 */
 function disableTotp(user) {

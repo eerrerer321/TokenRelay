@@ -411,8 +411,12 @@ async def list_users(request: Request):
         with_totp = set((await session.execute(
             select(UserTotp.user_id).where(UserTotp.enabled_at.is_not(None))
         )).scalars())
+        inviter_of = dict((await session.execute(select(Referral.invitee_id, Referral.inviter_id))).tuples().all())
+    emails = {u.id: u.email for u in rows}
+    # inviter_email：用誰的個人邀請碼註冊；用站長碼註冊的沒有推薦人（null）
     return [{"id": u.id, "email": u.email, "balance_usd": format_usd(u.balance_micro),
-             "created_at": iso_utc(u.created_at), "totp": u.id in with_totp} for u in rows]
+             "created_at": iso_utc(u.created_at), "totp": u.id in with_totp,
+             "inviter_email": emails.get(inviter_of.get(u.id))} for u in rows]
 
 
 @router.post("/api/users/{user_id}/disable-2fa", status_code=204)

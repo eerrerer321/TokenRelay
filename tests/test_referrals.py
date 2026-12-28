@@ -291,3 +291,13 @@ async def test_admin_disables_inviter_stops_signups_and_awards(ah):
     assert (await chat(ah, key)).status_code == 200  # 恢復後照發，停用期間不補
     data = await summary(c, alice)
     assert data["code_active"] is True and data["earned_usd"] == "0.000008"
+
+
+async def test_admin_user_list_shows_inviter_email(ah):
+    """用個人碼註冊的顯示推薦人；用站長碼註冊的沒有推薦人。"""
+    owner, _ = await register(ah.client, INVITE, "owner@example.com")
+    code = (await summary(ah.client, owner))["code"]
+    await register(ah.client, code, "friend@example.com")
+    users = (await ah.client.get("/admin/api/users")).json()
+    assert {u["email"]: u["inviter_email"] for u in users} == {
+        "owner@example.com": None, "friend@example.com": "owner@example.com"}

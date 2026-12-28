@@ -461,17 +461,19 @@
               <button class="btn btn-primary" type="button" data-copy-from="setup-codex-cmd" disabled>複製設定指令</button>
             </li>
             <li><strong>貼到 PowerShell 執行</strong>看到提示後再輸入本站金鑰，輸入時不會顯示。</li>
-            <li><strong>開新視窗執行 <code>codex</code></strong>在你的專案資料夾裡執行。</li>
+            <li><strong>開新視窗執行 <code>codex --profile relay</code></strong>在你的專案資料夾裡執行。直接執行 <code>codex</code> 仍是你原本的 GPT。</li>
           </ol>
           <dl class="setup-facts">
-            <dt>會修改的檔案</dt>
-            <dd><code>%USERPROFILE%\.codex\config.toml</code></dd>
+            <dt>會建立的檔案</dt>
+            <dd><code>%USERPROFILE%\.codex\relay.config.toml</code></dd>
             <dt>金鑰存在</dt>
             <dd>環境變數 <code>RELAY_API_KEY</code></dd>
-            <dt>其他設定</dt>
-            <dd>會保留，並先備份成 <code>.bak</code></dd>
+            <dt>原本的 GPT 登入</dt>
+            <dd>不受影響，不會改到 <code>config.toml</code></dd>
             <dt>網頁搜尋</dt>
-            <dd>會關閉，本站不提供</dd>
+            <dd>用本站模型時會關閉，本站不提供</dd>
+            <dt>適用版本</dt>
+            <dd>Codex CLI 0.134.0 以上</dd>
           </dl>
         </div>
         <div class="setup-more">
@@ -482,9 +484,9 @@
           <details>
             <summary>手動設定（macOS／Linux 請用這個）</summary>
             <ol>
-              <li>打開設定檔，沒有就新建一個：Windows 是 <code>%USERPROFILE%\.codex\config.toml</code>，macOS／Linux 是 <code>~/.codex/config.toml</code>。</li>
-              <li>貼上下面這段。檔案裡原本就有 <code>model =</code> 這類開頭的設定的話，改成這裡的值；<code>[model_providers.relay]</code> 那段放在檔案最後。</li>
-              <li>以環境變數 <code>RELAY_API_KEY</code> 提供本站金鑰，在專案資料夾執行 <code>codex</code>。</li>
+              <li>新建一個檔案：Windows 是 <code>%USERPROFILE%\.codex\relay.config.toml</code>，macOS／Linux 是 <code>~/.codex/relay.config.toml</code>。不用改原本的 <code>config.toml</code>。</li>
+              <li>貼上下面這段並存檔。</li>
+              <li>以環境變數 <code>RELAY_API_KEY</code> 提供本站金鑰，在專案資料夾執行 <code>codex --profile relay</code>。</li>
             </ol>
             <button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="setup-codex" disabled>複製 TOML</button>
             <pre class="bg-body-tertiary" id="setup-codex"></pre>

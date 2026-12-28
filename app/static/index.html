@@ -136,7 +136,7 @@
               <div class="mb-3">
                 <label class="form-label" for="reg-invite">邀請碼</label>
                 <input class="form-control" id="reg-invite" name="invite_code" required maxlength="128">
-                <div class="form-text">可填站長或朋友的邀請碼。使用朋友的碼註冊後，朋友可獲得站方毛利的一部分，你的費用不變。註冊後不能更換。</div>
+                <div class="form-text">可填站長或朋友的邀請碼。使用朋友的碼註冊後，朋友可獲得站方毛利的一部分（加進儲值餘額，不能提現），你的費用不變。註冊後不能更換。</div>
               </div>
               <button class="btn btn-primary w-100" type="submit">註冊</button>
             </form>
@@ -635,7 +635,8 @@
 
   <!-- ============================================================ 邀請回饋 -->
   <section data-view="referral" class="d-none">
-    <h1 class="h4 mb-3">邀請回饋</h1>
+    <h1 class="h4 mb-2">邀請回饋</h1>
+    <p class="mb-3"><strong>回饋會直接加進你的儲值餘額，只能用來呼叫模型，不能提現。</strong></p>
     <div id="ref-status" class="alert alert-info" role="status">正在取得邀請碼…</div>
     <div id="ref-details" class="d-none">
     <div class="row g-3 mb-3">
@@ -657,7 +658,7 @@
       </div>
       <div class="col-6 col-lg-3">
         <div class="card h-100"><div class="card-body">
-          <div class="small text-body-secondary">累積回饋（美元）</div><div class="fs-4" id="ref-earned">-</div>
+          <div class="small text-body-secondary">累積回饋（美元，已加進餘額）</div><div class="fs-4" id="ref-earned">-</div>
           <div class="small text-body-secondary">本月 <span id="ref-month">-</span><span id="ref-cap"></span></div>
         </div></div>
       </div>
@@ -671,7 +672,7 @@
     </div>
     <div class="small text-body-secondary">
       毛利是實際扣款減去上游成本（回報值或進價估算）。成本不明、毛利不為正或儲值不發回饋。待核請求結案後按退款後的實收計算。
-      回饋直接加進站內餘額，可用來呼叫模型。每月上限和未滿 0.000001 美元的尾數於台灣時間每月 1 日歸零。
+      每月上限和未滿 0.000001 美元的尾數於台灣時間每月 1 日歸零。
     </div>
     </div>
   </section>

@@ -33,6 +33,7 @@ from app.billing import (
 )
 from app.config import ModelConfig, Settings, UpstreamConfig
 from app.models import ApiKey, Referral, ReferralCode
+from app.referrals import DISCOUNT_VALID
 from app.security import sha256_hex
 from app.settlement import SettlementIntent, persist_settlement_intent, sanitize_request_id
 from app.upstream_keys import KEY_REJECTED
@@ -100,7 +101,7 @@ class KeyAuth:
     api_key_id: int
     # 使用者送來的標頭：上游要對話 ID（session_header）時，從這裡讀使用者的工具帶的值
     request_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
-    referred: bool = False  # 有推薦人，而且推薦人的邀請碼沒被站長停用 → 享邀請折扣
+    referred: bool = False  # 用過站長碼，或推薦人的邀請碼沒被停用 → 享邀請折扣
 
 
 def upstream_session_id(auth: KeyAuth, client_value: str) -> str:
@@ -122,7 +123,7 @@ async def api_key_auth(request: Request) -> KeyAuth:
     async with request.app.state.sessionmaker() as session:
         row = (
             await session.execute(
-                select(ApiKey.id, ApiKey.user_id, ReferralCode.is_active.label("referred"))
+                select(ApiKey.id, ApiKey.user_id, DISCOUNT_VALID.label("referred"))
                 .outerjoin(Referral, Referral.invitee_id == ApiKey.user_id)
                 .outerjoin(ReferralCode, ReferralCode.user_id == Referral.inviter_id)
                 .where(ApiKey.key_hash == sha256_hex(token), ApiKey.is_active.is_(True))

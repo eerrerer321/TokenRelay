@@ -7,7 +7,7 @@
 import secrets
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -20,6 +20,11 @@ CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LENGTH = 12  # 32^12 ≈ 2^60，換 IP 也猜不完
 _CODE_ATTEMPTS = 5
 BACKFILL_WINDOW = timedelta(days=7)  # 註冊時沒填邀請碼，之後多久內可以補填
+
+
+# 用站長邀請碼加入：推薦人記成自己。沒有人領回饋，折扣也不受個人碼停用影響
+IS_SITE_INVITE = Referral.inviter_id == Referral.invitee_id
+DISCOUNT_VALID = or_(ReferralCode.is_active, IS_SITE_INVITE)
 
 
 def normalize_code(value: str) -> str:
@@ -80,14 +85,19 @@ async def attach(session: AsyncSession, invitee_id: int, inviter_id: int) -> Non
     session.add(Referral(invitee_id=invitee_id, inviter_id=inviter_id))
 
 
-async def inviter_active(session: AsyncSession, invitee_id: int) -> bool | None:
-    """推薦人的邀請碼是否有效；沒有推薦人回 None。"""
+async def attach_site(session: AsyncSession, user_id: int) -> None:
+    """記錄「用站長邀請碼加入」：只享折扣，沒有推薦人。"""
+    session.add(Referral(invitee_id=user_id, inviter_id=user_id))
+
+
+async def discount_valid(session: AsyncSession, invitee_id: int) -> bool | None:
+    """用過的邀請碼現在能不能享折扣；沒用過任何邀請碼回 None。"""
     row = (await session.execute(
-        select(ReferralCode.is_active).select_from(Referral)
+        select(DISCOUNT_VALID.label("valid")).select_from(Referral)
         .outerjoin(ReferralCode, ReferralCode.user_id == Referral.inviter_id)
         .where(Referral.invitee_id == invitee_id)
     )).first()
-    return None if row is None else bool(row.is_active)
+    return None if row is None else bool(row.valid)
 
 
 def backfill_deadline(created_at: datetime) -> datetime | None:
@@ -98,7 +108,7 @@ def backfill_deadline(created_at: datetime) -> datetime | None:
 
 async def invited_count(session: AsyncSession, inviter_id: int) -> int:
     return (await session.execute(
-        select(func.count()).select_from(Referral).where(Referral.inviter_id == inviter_id)
+        select(func.count()).select_from(Referral).where(Referral.inviter_id == inviter_id, ~IS_SITE_INVITE)
     )).scalar_one()
 
 
@@ -122,6 +132,7 @@ async def inviters(session: AsyncSession, month_start) -> list[dict]:
         .join(User, User.id == Referral.inviter_id)
         .join(invitee, invitee.id == Referral.invitee_id)
         .outerjoin(ReferralCode, ReferralCode.user_id == Referral.inviter_id)
+        .where(~IS_SITE_INVITE)
         .order_by(Referral.inviter_id, Referral.id)
     )).all()
     net = ReferralCommission.amount_micro - ReferralCommission.reversed_micro

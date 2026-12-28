@@ -18,6 +18,12 @@ from tests.test_admin import ADMIN, ah, chat, setup_friend
 from tests.test_relay import chat_body, post_chat
 
 
+@pytest.fixture(autouse=True)
+def discount_on(request):
+    if "h" in request.fixturenames:
+        request.getfixturevalue("h").app.state.settings.referral_discount_bp = 200
+
+
 async def summary(client, token):
     r = await client.get("/api/referral", headers=auth(token))
     assert r.status_code == 200, r.text
@@ -282,8 +288,11 @@ async def test_admin_user_list_shows_inviter_email(ah):
     code = (await summary(ah.client, owner))["code"]
     await register(ah.client, code, "friend@example.com")
     users = (await ah.client.get("/admin/api/users")).json()
-    assert {u["email"]: u["inviter_email"] for u in users} == {
-        "owner@example.com": None, "friend@example.com": "owner@example.com"}
+    await register(ah.client, "", "alone@example.com")
+    users = (await ah.client.get("/admin/api/users")).json()
+    assert {u["email"]: (u["inviter_email"], u["site_invite"]) for u in users} == {
+        "owner@example.com": (None, True), "friend@example.com": ("owner@example.com", False),
+        "alone@example.com": (None, False)}
 
 
 async def test_discount_covers_every_billing_type_and_large_amounts(h):
@@ -291,7 +300,8 @@ async def test_discount_covers_every_billing_type_and_large_amounts(h):
     await h.add_model(input_price=100_000_000, output_price=200_000_000)
     await h.add_model("painter", kind="image", input_price=None, output_price=None, image_price=40_000)
     await h.add_model("voice", kind="speech", input_price=100_000_000, output_price=None)
-    owner, key, _ = await invited(h)
+    owner, _ = await register(h.client, "", "alice@example.com")
+    _, key, _ = await invited(h, owner=owner)
     await h.credit("alice@example.com", 1_000_000)
     own_key = await h.create_key(owner)
     for k in (own_key, key):
@@ -315,12 +325,12 @@ def test_discount_rounds_up_and_never_becomes_free():
 
 
 async def test_register_without_code_then_backfill_once(h):
-    alice = await h.register_login()
+    alice, _ = await register(h.client, "", "alice@example.com")
     code = (await summary(h.client, alice))["code"]
     await h.add_model()
     bob, uid = await register(h.client, "")
     data = await summary(h.client, bob)
-    assert not data["has_inviter"] and not data["discount_active"] and data["backfill_until"]
+    assert not data["code_used"] and not data["discount_active"] and data["backfill_until"]
     key = await h.create_key(bob)
     await h.credit("bob@example.com", 1000)
     assert (await post_chat(h, key, chat_body())).status_code == 200
@@ -334,7 +344,7 @@ async def test_register_without_code_then_backfill_once(h):
     results = await asyncio.gather(*(fill(bob, f" {code.lower()} ") for _ in range(3)))
     assert sorted(r.status_code for r in results) == [201, 409, 409]
     data = await summary(h.client, bob)
-    assert data["has_inviter"] and data["discount_active"] and data["backfill_until"] is None
+    assert data["code_used"] and data["discount_active"] and data["backfill_until"] is None
     assert (await fill(alice, data["code"])).status_code == 400  # 不能互相推薦
     assert await h.balance() == 0  # 補填前的消費不回溯
     assert (await post_chat(h, key, chat_body())).status_code == 200
@@ -368,3 +378,27 @@ async def test_open_signup_is_limited_per_ip_but_codes_still_work(h):
     await register(h.client, "", "u6@example.com", expected=429)
     await register(h.client, INVITE, "u7@example.com")
     await register(h.client, "wrong-code-123", "u8@example.com", expected=403)
+
+
+async def test_site_code_gets_discount_but_nobody_gets_paid(h):
+    """站長碼：註冊時填或事後補填都打 98 折，沒有人領回饋，也不算成邀請了自己。"""
+    await h.add_model()
+    early, _ = await register(h.client, INVITE, "early@example.com")
+    late, late_id = await register(h.client, "", "late@example.com")
+    url = "/api/referral/inviter"
+    assert (await h.client.post(url, headers=auth(late), json={"invite_code": f" {INVITE} "})).status_code == 201
+    assert (await h.client.post(url, headers=auth(early), json={"invite_code": INVITE})).status_code == 409
+    for token, email in ((early, "early@example.com"), (late, "late@example.com")):
+        key = await h.create_key(token)
+        await h.credit(email, 1000)
+        assert (await post_chat(h, key, chat_body())).status_code == 200
+        assert await h.balance(email) == 1000 - 49
+        data = await summary(h.client, token)
+        assert data["discount_active"] and data["backfill_until"] is None
+        assert data["invited"] == 0 and data["commissions"] == [] and data["earned_usd"] == "0.000000"
+    async with h.sm.begin() as s:
+        assert (await s.scalars(select(ReferralCommission))).all() == []
+        assert await referrals.inviters(s, utcnow()) == []
+        # 停用他自己的個人碼，只影響他推薦的人，不影響他的站長碼折扣
+        await referrals.set_active(s, late_id, False)
+    assert (await summary(h.client, late))["discount_active"]

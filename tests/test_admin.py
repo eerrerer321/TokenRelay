@@ -178,8 +178,7 @@ async def test_changes_require_custom_header_against_csrf(ah):
 
 async def setup_friend(ah, credit_usd="1"):
     c = ah.client
-    assert (await c.post("/api/register", json={"email": "f@example.com", "password": "friend-pass-1",
-                                                "invite_code": INVITE})).status_code == 201
+    assert (await c.post("/api/register", json={"email": "f@example.com", "password": "friend-pass-1"})).status_code == 201
     token = (await c.post("/api/login", json={"email": "f@example.com", "password": "friend-pass-1"})).json()["token"]
     key = (await c.post("/api/keys", json={"name": "k"}, headers=auth(token))).json()["key"]
     user_id = (await c.get("/admin/api/users")).json()[0]["id"]

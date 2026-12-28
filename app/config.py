@@ -233,7 +233,7 @@ class Settings(BaseModel):
     # ---- 邀請回饋：比例都用 basis point 存（100 = 1%），0 = 停用 ----
     # 推薦人拿朋友「實際扣款」的多少
     referral_rate_bp: int = Field(default=300, ge=0, le=10_000)
-    # 有推薦人的帳號，每筆消費直接少收多少（200 = 98 折）
+    # 用邀請碼（朋友或站長的）加入的帳號，每筆消費直接少收多少（200 = 98 折）
     referral_discount_bp: int = Field(default=200, ge=0, le=5_000)
     # 每位邀請人「台灣時間每個月」最多拿多少；None = 不設上限
     referral_monthly_cap_micro: int | None = Field(default=20_000_000, gt=0, le=2**63 - 1)

@@ -114,6 +114,7 @@ async def h(tmp_path):
     settings = Settings(
         database_url=database_url,
         invite_code=INVITE,
+        referral_discount_bp=0,  # 測試帳號用站長碼註冊；其他測試按原價驗算，折扣在 test_referrals 測
         max_concurrent_per_user=50,
         chain_name="bsc-test",
         chain_rpc_url="http://rpc.test",

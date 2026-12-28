@@ -303,7 +303,7 @@ const zhe = (percent) => `${String(100 - Number(percent)).replace(/^(\d)0$/, "$1
 // 註冊頁的優惠說明：比例由後台設定，抓不到就不顯示，不影響註冊
 fetch("/api/referral/offer").then((r) => (r.ok ? r.json() : null)).then((offer) => {
   if (offer && Number(offer.discount_percent) > 0) {
-    $("reg-offer").textContent = `填朋友的邀請碼，每次消費享 ${zhe(offer.discount_percent)}。`;
+    $("reg-offer").textContent = `填邀請碼，每次消費享 ${zhe(offer.discount_percent)}。`;
   }
 }).catch(() => {});
 
@@ -390,7 +390,7 @@ const MODEL_KINDS = { chat: "對話", embedding: "embeddings", image: "產生圖
 
 async function loadModels() {
   const [rows, referral] = await Promise.all([api("/api/models"), api("/api/referral")]);
-  $("model-discount").textContent = `你有推薦人，實際扣款是上列價格的 ${zhe(referral.discount_percent)}。`;
+  $("model-discount").textContent = `你已使用邀請碼，實際扣款是上列價格的 ${zhe(referral.discount_percent)}。`;
   $("model-discount").classList.toggle("d-none", !referral.discount_active);
   const tbody = $("model-list");
   if (!rows.length) return emptyRow(tbody, 8, "站長還沒開放任何模型");
@@ -809,7 +809,7 @@ async function loadReferral() {
   $("ref-rate").textContent = data.rate_percent;
   const offer = Number(data.discount_percent) > 0 ? zhe(data.discount_percent) : "原價";
   $("ref-discount").textContent = offer;
-  $("ref-my-discount").textContent = `你有推薦人，每次消費享 ${offer}，扣款時直接折抵。`;
+  $("ref-my-discount").textContent = `你已使用邀請碼，每次消費享 ${offer}，扣款時直接折抵。`;
   $("ref-my-discount").classList.toggle("d-none", !data.discount_active);
   $("ref-backfill-offer").textContent = offer;
   $("ref-backfill-until").textContent = data.backfill_until ? fmtTime(data.backfill_until) : "";

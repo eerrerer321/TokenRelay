@@ -151,7 +151,10 @@ class ReferralCode(Base):
 
 
 class Referral(Base):
-    """誰邀請了誰。一個新帳號最多只會被紀錄一次。"""
+    """誰邀請了誰。一個新帳號最多只會被紀錄一次。
+
+    inviter_id 等於 invitee_id 表示用的是站長邀請碼：享折扣，但沒有推薦人、不發回饋。
+    """
 
     __tablename__ = "referrals"
 

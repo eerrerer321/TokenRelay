@@ -418,7 +418,7 @@ function renderUsers() {
   tbody.replaceChildren(...users.map((u) => el("tr", {},
     el("td", {}, u.id),
     el("td", {}, u.email, u.totp ? el("span", { class: "badge text-bg-success ms-1" }, "2FA") : null),
-    el("td", {}, u.inviter_email || "—"),
+    el("td", {}, u.inviter_email || (u.site_invite ? "站長" : "—")),
     el("td", { class: "text-end font-monospace" }, trimPrice(u.balance_usd) || "0"),
     el("td", { class: "small" }, fmtTime(u.created_at)),
     el("td", { class: "text-end text-nowrap" },

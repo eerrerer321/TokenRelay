@@ -38,6 +38,7 @@ async def env(tmp_path):
         database_url=os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{(tmp_path / 'recon.db').as_posix()}",
         chain_name="bsc-test",
         invite_code=INVITE,
+        referral_discount_bp=0,
         max_concurrent_per_user=20,
         upstreams={
             "fake": UpstreamConfig(name="fake", base_url="http://upstream/v1", api_key=UPSTREAM_SECRET),

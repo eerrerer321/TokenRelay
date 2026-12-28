@@ -170,6 +170,8 @@ async def register(body: RegisterIn, request: Request):
             user_id = user.id
             if inviter_id is not None:
                 await referrals.attach(session, user_id, inviter_id)
+            elif raw_code:
+                await referrals.attach_site(session, user_id)
             await referrals.ensure_code(session, user_id, reserved=settings.invite_code)
     except IntegrityError:
         raise HTTPException(409, "這個 email 已經註冊過") from None
@@ -597,11 +599,15 @@ async def set_inviter(body: InviterIn, request: Request, user: User = Depends(cu
     try:
         async with request.app.state.sessionmaker.begin() as session:
             await lock_active_session(session, request, user)
-            if await referrals.inviter_active(session, user.id) is not None:
-                raise HTTPException(409, "已經有推薦人，不能更換")
+            if await referrals.discount_valid(session, user.id) is not None:
+                raise HTTPException(409, "已經填過邀請碼，不能更換")
             if referrals.backfill_deadline(user.created_at) is None:
                 raise HTTPException(403, "已超過註冊後 7 天的補填期限")
-            inviter_id = await referrals.code_owner(session, body.invite_code)
+            raw_code, site_code = body.invite_code.strip(), request.app.state.settings.invite_code
+            if site_code and hmac.compare_digest(raw_code.encode(), site_code.encode()):
+                await referrals.attach_site(session, user.id)
+                return {"ok": True}
+            inviter_id = await referrals.code_owner(session, raw_code)
             if inviter_id is None:
                 request.app.state.login_guard.record_failure(ip_key)
                 raise HTTPException(400, "邀請碼錯誤或已停用")
@@ -612,7 +618,7 @@ async def set_inviter(body: InviterIn, request: Request, user: User = Depends(cu
                 raise HTTPException(400, "對方是你推薦的朋友，不能互相推薦")
             await referrals.attach(session, user.id, inviter_id)
     except IntegrityError:
-        raise HTTPException(409, "已經有推薦人，不能更換") from None
+        raise HTTPException(409, "已經填過邀請碼，不能更換") from None
     return {"ok": True}
 
 
@@ -626,7 +632,7 @@ async def referral_summary(request: Request, user: User = Depends(current_user))
         active = (code != referrals.normalize_code(settings.invite_code)
                   and await referrals.code_owner(session, code) == user.id)
         invited = await referrals.invited_count(session, user.id)
-        inviter = await referrals.inviter_active(session, user.id)
+        discount = await referrals.discount_valid(session, user.id)
         earned = await referrals.earned_micro(session, user.id)
         this_month = await referrals.monthly_earned_micro(session, user.id, month_start)
         rows = (await session.execute(
@@ -640,9 +646,9 @@ async def referral_summary(request: Request, user: User = Depends(current_user))
         "code": code,
         **referral_settings(settings),
         "code_active": active,
-        "has_inviter": inviter is not None,
-        "discount_active": bool(inviter) and settings.referral_discount_bp > 0,
-        "backfill_until": iso_utc(referrals.backfill_deadline(user.created_at)) if inviter is None else None,
+        "code_used": discount is not None,
+        "discount_active": bool(discount) and settings.referral_discount_bp > 0,
+        "backfill_until": iso_utc(referrals.backfill_deadline(user.created_at)) if discount is None else None,
         "invited": invited,
         "earned_usd": format_usd(earned),
         "this_month_usd": format_usd(this_month),

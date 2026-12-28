@@ -250,6 +250,12 @@
   <!-- ============================================================ 儲值 -->
   <section data-view="deposit" class="d-none">
     <h1 class="h4 mb-3">儲值</h1>
+    <div class="mb-3 d-none" id="fx-rate">
+      <div>美元匯率（參考）：1 美元 ≈ <strong class="font-monospace"><span id="fx-value"></span></strong> 新台幣</div>
+      <div class="small text-body-secondary">
+        財政部關務署每旬報關匯率，買入 <span id="fx-buy"></span>、賣出 <span id="fx-sell"></span> 的平均，適用 <span id="fx-period"></span>。不是即時匯率。
+      </div>
+    </div>
     <div class="alert alert-warning d-none" id="deposit-disabled">站長還沒開啟儲值功能。</div>
     <div class="row g-4" id="deposit-main">
       <div class="col-lg-5">

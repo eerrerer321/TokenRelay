@@ -857,7 +857,22 @@ let currentOrder = null;
 let pollTimer = null;
 let countdownTimer = null;
 
+/** 參考匯率只是輔助資訊：抓不到就不顯示，不能影響儲值。 */
+async function loadExchangeRate() {
+  let rate = null;
+  try {
+    rate = (await api("/api/exchange-rate")).rate;
+  } catch { /* 不顯示就好 */ }
+  $("fx-rate").classList.toggle("d-none", !rate);
+  if (!rate) return;
+  $("fx-value").textContent = rate.usd_twd;
+  $("fx-buy").textContent = rate.buy;
+  $("fx-sell").textContent = rate.sell;
+  $("fx-period").textContent = `${rate.start.replaceAll("-", "/")}～${rate.end.replaceAll("-", "/")}`;
+}
+
 async function loadDeposit() {
+  loadExchangeRate();
   if (!depositOptions) depositOptions = await api("/api/deposits/options");
   const opts = depositOptions;
   $("deposit-disabled").classList.toggle("d-none", opts.enabled);

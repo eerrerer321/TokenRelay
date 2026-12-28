@@ -1196,12 +1196,6 @@ function route() {
   });
 }
 
-// 依系統設定切換深色／淺色
-const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
-const applyTheme = () => { document.documentElement.dataset.bsTheme = darkQuery.matches ? "dark" : "light"; };
-darkQuery.addEventListener("change", applyTheme);
-applyTheme();
-
 // 金鑰和備用碼只顯示一次。必要的樣式或對話框載入失敗時，先擋下操作並說明原因。
 if (!window.bootstrap?.Modal || getComputedStyle($("navbar")).display !== "none") {
   document.body.replaceChildren(el("p", { role: "alert" },

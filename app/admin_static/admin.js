@@ -919,5 +919,4 @@ const LOADERS = { "#tab-overview": loadOverview, "#tab-revenue": loadRevenue, "#
 for (const button of document.querySelectorAll('[data-bs-toggle="tab"]')) {
   button.addEventListener("shown.bs.tab", () => guarded(LOADERS[button.dataset.bsTarget]));
 }
-document.documentElement.dataset.bsTheme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 guarded(loadOverview);

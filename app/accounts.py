@@ -29,6 +29,7 @@ from app.models import (
     ApiKey,
     Ledger,
     PasswordReset,
+    Referral,
     ReferralCommission,
     TotpRecoveryCode,
     UsageLog,
@@ -59,10 +60,10 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def check_not_locked(request: Request, *keys: str) -> None:
+def check_not_locked(request: Request, *keys: str, reason: str = "失敗太多次") -> None:
     wait = request.app.state.login_guard.retry_after(*keys)
     if wait:
-        raise HTTPException(429, f"失敗太多次，請 {math.ceil(wait / 60)} 分鐘後再試",
+        raise HTTPException(429, f"{reason}，請 {math.ceil(wait / 60)} 分鐘後再試",
                             headers={"Retry-After": str(wait)})
 
 
@@ -110,7 +111,11 @@ async def invalidate_access(session, user_id: int, *, keep_session: str | None =
 class RegisterIn(BaseModel):
     email: str = Field(max_length=254)
     password: str = Field(min_length=10, max_length=128)
-    invite_code: str = Field(max_length=128)
+    invite_code: str = Field(default="", max_length=128)  # 選填；有填就必須正確
+
+
+class InviterIn(BaseModel):
+    invite_code: str = Field(min_length=1, max_length=128)
 
 
 class LoginIn(BaseModel):
@@ -134,11 +139,11 @@ async def register(body: RegisterIn, request: Request):
         request.app.state.login_guard.record_failure(ip_key)
         raise HTTPException(403, "邀請碼錯誤，或註冊未開放")
 
-    if not settings.invite_code or not raw_code:
+    if not settings.invite_code:  # 留空 = 關閉註冊，有沒有填邀請碼都不行
         reject_code()
     site_code = hmac.compare_digest(raw_code.encode(), settings.invite_code.encode())
     inviter_id = None
-    if not site_code:
+    if raw_code and not site_code:
         # 先擋無效碼，避免白做昂貴的密碼雜湊；站長碼保留原本的大小寫規則。
         if referrals.normalize_code(raw_code) == referrals.normalize_code(settings.invite_code):
             reject_code()
@@ -149,6 +154,11 @@ async def register(body: RegisterIn, request: Request):
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(400, "email 格式錯誤")
+    if not raw_code:
+        # 不用邀請碼就能註冊：改以 IP 限制次數，擋大量開帳號和試探哪些 email 註冊過
+        signup_key = f"signup:{ip_key}"
+        check_not_locked(request, signup_key, reason="註冊太多次")
+        request.app.state.login_guard.record_failure(signup_key)
     password_hash = await anyio.to_thread.run_sync(hash_password, body.password)
     try:
         async with sm.begin() as session:
@@ -568,8 +578,42 @@ async def me(user: User = Depends(current_user)):
 def referral_settings(settings) -> dict:
     cap = settings.referral_monthly_cap_micro
     return {"rate_percent": referrals.format_rate(settings.referral_rate_bp),
+            "discount_percent": referrals.format_rate(settings.referral_discount_bp),
             "monthly_cap_usd": None if cap is None else format_usd(cap),
             "registration_open": bool(settings.invite_code)}
+
+
+@router.get("/referral/offer")
+async def referral_offer(request: Request):
+    """註冊頁顯示用，不需登入：目前的折扣、回饋比例與是否開放註冊。"""
+    return referral_settings(request.app.state.settings)
+
+
+@router.post("/referral/inviter", status_code=201)
+async def set_inviter(body: InviterIn, request: Request, user: User = Depends(current_user)):
+    """註冊時沒填邀請碼的人，7 天內補填一次。只影響之後的消費，不回溯。"""
+    ip_key = f"ip:{client_ip(request)}"
+    check_not_locked(request, ip_key)  # 擋一直猜邀請碼
+    try:
+        async with request.app.state.sessionmaker.begin() as session:
+            await lock_active_session(session, request, user)
+            if await referrals.inviter_active(session, user.id) is not None:
+                raise HTTPException(409, "已經有推薦人，不能更換")
+            if referrals.backfill_deadline(user.created_at) is None:
+                raise HTTPException(403, "已超過註冊後 7 天的補填期限")
+            inviter_id = await referrals.code_owner(session, body.invite_code)
+            if inviter_id is None:
+                request.app.state.login_guard.record_failure(ip_key)
+                raise HTTPException(400, "邀請碼錯誤或已停用")
+            if inviter_id == user.id:
+                raise HTTPException(400, "不能使用自己的邀請碼")
+            if await session.scalar(select(Referral.id).where(
+                    Referral.invitee_id == inviter_id, Referral.inviter_id == user.id)):
+                raise HTTPException(400, "對方是你推薦的朋友，不能互相推薦")
+            await referrals.attach(session, user.id, inviter_id)
+    except IntegrityError:
+        raise HTTPException(409, "已經有推薦人，不能更換") from None
+    return {"ok": True}
 
 
 @router.get("/referral")
@@ -582,6 +626,7 @@ async def referral_summary(request: Request, user: User = Depends(current_user))
         active = (code != referrals.normalize_code(settings.invite_code)
                   and await referrals.code_owner(session, code) == user.id)
         invited = await referrals.invited_count(session, user.id)
+        inviter = await referrals.inviter_active(session, user.id)
         earned = await referrals.earned_micro(session, user.id)
         this_month = await referrals.monthly_earned_micro(session, user.id, month_start)
         rows = (await session.execute(
@@ -595,6 +640,9 @@ async def referral_summary(request: Request, user: User = Depends(current_user))
         "code": code,
         **referral_settings(settings),
         "code_active": active,
+        "has_inviter": inviter is not None,
+        "discount_active": bool(inviter) and settings.referral_discount_bp > 0,
+        "backfill_until": iso_utc(referrals.backfill_deadline(user.created_at)) if inviter is None else None,
         "invited": invited,
         "earned_usd": format_usd(earned),
         "this_month_usd": format_usd(this_month),

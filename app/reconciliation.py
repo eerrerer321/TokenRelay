@@ -396,10 +396,8 @@ async def resolve_usage(
             .limit(1)
         )).scalar_one()
 
-    # 待核時尚未發放。只按結案後的淨實收減去原上游成本計算，不必向邀請人追扣。
-    await accrue_referral(session, usage_id, invitee_id=usage.user_id, cost=net_cost_micro,
-                          upstream_cost=usage.upstream_cost_micro,
-                          upstream_allowance=usage.upstream_allowance_micro)
+    # 待核時尚未發放。只按結案後的淨實收計算，不必向邀請人追扣。
+    await accrue_referral(session, usage_id, invitee_id=usage.user_id, cost=net_cost_micro)
 
     await session.execute(
         update(UsageLog)

@@ -20,9 +20,19 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import select
 
-from app.billing import MICRO, HoldRejected, calc_cost, estimate_hold, format_usd, place_hold, settle, upstream_spend_today
+from app.billing import (
+    MICRO,
+    HoldRejected,
+    apply_discount,
+    calc_cost,
+    estimate_hold,
+    format_usd,
+    place_hold,
+    settle,
+    upstream_spend_today,
+)
 from app.config import ModelConfig, Settings, UpstreamConfig
-from app.models import ApiKey
+from app.models import ApiKey, Referral, ReferralCode
 from app.security import sha256_hex
 from app.settlement import SettlementIntent, persist_settlement_intent, sanitize_request_id
 from app.upstream_keys import KEY_REJECTED
@@ -90,6 +100,7 @@ class KeyAuth:
     api_key_id: int
     # 使用者送來的標頭：上游要對話 ID（session_header）時，從這裡讀使用者的工具帶的值
     request_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    referred: bool = False  # 有推薦人，而且推薦人的邀請碼沒被站長停用 → 享邀請折扣
 
 
 def upstream_session_id(auth: KeyAuth, client_value: str) -> str:
@@ -111,14 +122,16 @@ async def api_key_auth(request: Request) -> KeyAuth:
     async with request.app.state.sessionmaker() as session:
         row = (
             await session.execute(
-                select(ApiKey.id, ApiKey.user_id).where(
-                    ApiKey.key_hash == sha256_hex(token), ApiKey.is_active.is_(True)
-                )
+                select(ApiKey.id, ApiKey.user_id, ReferralCode.is_active.label("referred"))
+                .outerjoin(Referral, Referral.invitee_id == ApiKey.user_id)
+                .outerjoin(ReferralCode, ReferralCode.user_id == Referral.inviter_id)
+                .where(ApiKey.key_hash == sha256_hex(token), ApiKey.is_active.is_(True))
             )
         ).first()
     if row is None:
         raise OpenAIError(401, "API key 無效或已停用", "invalid_api_key", "authentication_error")
-    return KeyAuth(user_id=row.user_id, api_key_id=row.id, request_headers=request.headers)
+    return KeyAuth(user_id=row.user_id, api_key_id=row.id, request_headers=request.headers,
+                   referred=bool(row.referred))
 
 
 @router.get("/models")
@@ -543,7 +556,7 @@ class RelayJob:
 
     def __init__(self, state, auth: KeyAuth, model: ModelConfig, upstream: UpstreamConfig, content: bytes,
                  hold: int, usage_id: int, api: ApiFormat = CHAT_API, cost: Callable[[Usage], int] | None = None,
-                 *, budget_reserve: int | None = None):
+                 *, budget_reserve: int | None = None, discount_bp: int = 0):
         self.sm = state.sessionmaker
         self.http: httpx.AsyncClient = state.http
         self.limiter = state.limiter
@@ -553,6 +566,7 @@ class RelayJob:
         self.reserve = budget_reserve if budget_reserve is not None else hold
         self.api = api
         self._cost = cost
+        self.discount_bp = discount_bp
         self.key_pool = state.upstream_keys
         self.upstream_key = ""  # 這次實際用的那把；送出前才從共用池挑（見 _open_with_pool）
         self.free = False  # 這次是不是由免費上游回答
@@ -581,13 +595,17 @@ class RelayJob:
             self.url = upstream.base_url.rstrip("/") + self.api.path
 
     def cost(self, usage: Usage) -> int:
+        """這筆要收多少（已套用邀請折扣）。"""
+        return apply_discount(self._list_cost(usage), self.discount_bp)
+
+    def _list_cost(self, usage: Usage) -> int:
         if self._cost is not None:  # 例如圖片按張數計費
             return self._cost(usage)
         return calc_cost(usage[0], usage[1], self.model.input_price_micro, self.model.output_price_micro or 0,
                          cached_tokens=usage[2], cached_input_price_micro=self.model.cached_input_price_micro)
 
     def upstream_spend(self, usage: Usage | None) -> tuple[int | None, bool | None, int | None]:
-        """（上游收站方多少、是不是估的、用掉多少 opencode Go 方案額度）。用於收益和分潤，不影響收費。
+        """（上游收站方多少、是不是估的、用掉多少 opencode Go 方案額度）。用於收益試算，不影響收費。
 
         上游有回報 cost 就用回報值（opencode Go 額度內是 0，額度另外記）；沒有就用進價 × token 數或每張進價估算；
         進價沒填 → 不知道（None）。
@@ -1038,6 +1056,9 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
         raise OpenAIError(
             503, "站方啟用了每日花費上限，但未提供進價保留估算，暫停服務", "upstream_cost_not_configured", "server_error"
         )
+    # 預扣和結算用同一個折扣：送出後才改設定或停用邀請碼，不影響這一筆
+    discount_bp = state.settings.referral_discount_bp if auth.referred else 0
+    hold = apply_discount(hold, discount_bp)
     limiter = state.limiter
     if not limiter.try_acquire(auth.user_id):
         raise OpenAIError(
@@ -1069,4 +1090,5 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
         limiter.release(auth.user_id)
         raise
 
-    return RelayJob(state, auth, model, upstream, content, hold, usage_id, api, cost, budget_reserve=budget_reserve)
+    return RelayJob(state, auth, model, upstream, content, hold, usage_id, api, cost, budget_reserve=budget_reserve,
+                    discount_bp=discount_bp)

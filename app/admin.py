@@ -341,7 +341,7 @@ class SettingsValues(BaseModel):
     values: dict[str, str] = Field(default_factory=dict)
 
 
-_REFERRAL_KEYS = frozenset({"rate_percent", "monthly_cap_usd"})
+_REFERRAL_KEYS = frozenset({"rate_percent", "discount_percent", "monthly_cap_usd"})
 
 
 async def _referral_state(request: Request) -> dict:
@@ -363,17 +363,18 @@ async def get_referral(request: Request):
 
 @router.put("/api/referral")
 async def update_referral(body: SettingsValues, request: Request):
-    """改回饋比例與每人每月上限。比例存成 basis point（1000 = 10%），舊帳不回溯。"""
+    """改回饋比例、受邀折扣與每人每月上限。比例存成 basis point（100 = 1%），舊帳不回溯。"""
     unknown = set(body.values) - _REFERRAL_KEYS
     if unknown:
         raise HTTPException(400, f"不認得的名稱：{', '.join(sorted(unknown))}")
-    if not body.values or ("rate_percent" in body.values and not body.values["rate_percent"].strip()):
-        raise HTTPException(400, "請填寫回饋比例，暫停發放請填 0")
+    if not body.values or any(not body.values[k].strip() for k in ("rate_percent", "discount_percent")
+                              if k in body.values):
+        raise HTTPException(400, "請填寫回饋比例與折扣，暫停請填 0")
 
     def edit(text: str) -> str:
         return config_edit.set_values(text, "referral", body.values, create=True)
 
-    await _edit_config(request, edit, apply=("referral_rate_bp", "referral_monthly_cap_micro"))
+    await _edit_config(request, edit, apply=("referral_rate_bp", "referral_discount_bp", "referral_monthly_cap_micro"))
     return await _referral_state(request)
 
 

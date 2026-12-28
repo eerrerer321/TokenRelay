@@ -230,9 +230,11 @@ class Settings(BaseModel):
     # 每天（台灣時間 00:00 起算）上游總花費上限，超過就暫停接新請求；None = 不限制
     daily_upstream_limit_micro: int | None = None
 
-    # ---- 邀請回饋：邀請人的朋友每筆消費，按「站方毛利」分一部分給邀請人 ----
-    # 比例用 basis point 存（1000 = 10%）；0 = 不發回饋
-    referral_rate_bp: int = Field(default=1000, ge=0, le=10_000)
+    # ---- 邀請回饋：比例都用 basis point 存（100 = 1%），0 = 停用 ----
+    # 推薦人拿朋友「實際扣款」的多少
+    referral_rate_bp: int = Field(default=300, ge=0, le=10_000)
+    # 有推薦人的帳號，每筆消費直接少收多少（200 = 98 折）
+    referral_discount_bp: int = Field(default=200, ge=0, le=5_000)
     # 每位邀請人「台灣時間每個月」最多拿多少；None = 不設上限
     referral_monthly_cap_micro: int | None = Field(default=20_000_000, gt=0, le=2**63 - 1)
 
@@ -284,9 +286,9 @@ class Settings(BaseModel):
             raise ValueError("必須大於 0（不想限制就留空）")
         return value
 
-    @field_validator("referral_rate_bp", mode="before")
+    @field_validator("referral_rate_bp", "referral_discount_bp", mode="before")
     @classmethod
-    def _parse_referral_rate(cls, value):
+    def _parse_referral_rate(cls, value, info):
         if isinstance(value, str):
             text = value.strip().removesuffix("%").strip()
             if not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?", text):
@@ -294,6 +296,8 @@ class Settings(BaseModel):
             percent = Decimal(text)
             if percent > 100:
                 raise ValueError("必須介於 0 到 100（單位是百分比）")
+            if info.field_name == "referral_discount_bp" and percent > 50:
+                raise ValueError("折扣必須介於 0 到 50（單位是百分比，2 = 打 98 折）")
             return int(percent * 100)
         return value
 
@@ -410,6 +414,7 @@ _SECTION_FIELDS = {
     },
     "referral": {
         "rate_percent": "referral_rate_bp",
+        "discount_percent": "referral_discount_bp",
         "monthly_cap_usd": "referral_monthly_cap_micro",
     },
     "smtp": {

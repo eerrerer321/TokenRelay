@@ -134,9 +134,9 @@
                 <div class="form-text">至少 10 個字元</div>
               </div>
               <div class="mb-3">
-                <label class="form-label" for="reg-invite">邀請碼</label>
-                <input class="form-control" id="reg-invite" name="invite_code" required maxlength="128">
-                <div class="form-text">可填站長或朋友的邀請碼。使用朋友的碼註冊後，朋友可獲得站方毛利的一部分（加進儲值餘額，不能提現），你的費用不變。註冊後不能更換。</div>
+                <label class="form-label" for="reg-invite">邀請碼（選填）</label>
+                <input class="form-control" id="reg-invite" name="invite_code" maxlength="128">
+                <div class="form-text"><span id="reg-offer"></span>沒有可以先留空，註冊後 7 天內能在「邀請回饋」補填一次，填了就不能更換。</div>
               </div>
               <button class="btn btn-primary w-100" type="submit">註冊</button>
             </form>
@@ -599,6 +599,7 @@
         <tbody id="model-list"></tbody>
       </table>
     </div>
+    <p class="small text-success d-none" id="model-discount"></p>
     <p class="small text-body-secondary">
       每次請求會先預扣費用，按實際用量退回差額，最多收取該筆預扣。用量不明或上游逾時會保留預扣，待站長對帳後確認或退款。
     </p>
@@ -653,7 +654,7 @@
             <input class="form-control font-monospace" id="ref-code" readonly>
             <button class="btn btn-outline-primary" id="ref-copy" type="button" data-copy-from="ref-code">複製</button>
           </div>
-          <div class="form-text">朋友註冊時填入這組碼，之後使用模型，你可獲得該筆站方毛利的 <strong id="ref-rate">-</strong>%。只計算你直接邀請的朋友。</div>
+          <div class="form-text">朋友填入這組碼後，他每次消費享 <strong id="ref-discount">-</strong>，你可獲得他實際扣款的 <strong id="ref-rate">-</strong>%。只計算你直接邀請的朋友。</div>
         </div></div>
       </div>
       <div class="col-6 col-lg-3">
@@ -669,6 +670,18 @@
         </div></div>
       </div>
     </div>
+    <div class="alert alert-success d-none" id="ref-my-discount"></div>
+    <form class="card mb-3 d-none" id="ref-backfill"><div class="card-body">
+      <label class="form-label" for="ref-inviter-code">補填朋友的邀請碼</label>
+      <div class="input-group">
+        <input class="form-control font-monospace" id="ref-inviter-code" name="invite_code" required maxlength="128" autocomplete="off">
+        <button class="btn btn-primary" type="submit">送出</button>
+      </div>
+      <div class="form-text">
+        填了之後，你每次消費享 <span id="ref-backfill-offer"></span>，從下一次請求開始，之前的消費不回溯。
+        期限到 <span id="ref-backfill-until"></span>，只能填一次，不能更換。
+      </div>
+    </div></form>
     <h2 class="h6">回饋明細（最近 100 筆）</h2>
     <div class="table-responsive">
       <table class="table table-sm align-middle">
@@ -677,7 +690,7 @@
       </table>
     </div>
     <div class="small text-body-secondary">
-      毛利是實際扣款減去上游成本（回報值或進價估算）。成本不明、毛利不為正或儲值不發回饋。待核請求結案後按退款後的實收計算。
+      回饋按朋友折扣後的實際扣款計算，儲值不發回饋。待核請求結案後按退款後的實收計算。
       每月上限和未滿 0.000001 美元的尾數於台灣時間每月 1 日歸零。
     </div>
     </div>

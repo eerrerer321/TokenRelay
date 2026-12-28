@@ -1,4 +1,4 @@
-"""邀請關係、毛利回饋與帳本。h 會在每個案例結束時檢查所有帳號的帳本及餘額。"""
+"""邀請關係、受邀折扣、消費回饋與帳本。h 會在每個案例結束時檢查所有帳號的帳本及餘額。"""
 
 import asyncio
 from datetime import datetime, timedelta
@@ -80,7 +80,7 @@ async def test_existing_user_gets_one_stable_code_under_concurrency(h):
     assert set(codes) == {await get_code()}
 
 
-async def test_only_direct_inviter_gets_margin_and_no_private_details(h):
+async def test_only_direct_inviter_gets_share_and_no_private_details(h):
     await h.add_model()
     alice, key, _ = await invited(h)
     bob = (await h.client.post("/api/login", json={
@@ -90,23 +90,24 @@ async def test_only_direct_inviter_gets_margin_and_no_private_details(h):
     for extra in ({}, {"cost": 0.00006}, {"cost": 0.00005}, {"cost": 0.00003}):
         h.upstream.usage_extra = extra
         assert (await post_chat(h, key, chat_body())).status_code == 200
-    assert await h.balance() == 2  # 實收 50，僅最後一筆有正毛利 20
+    assert await h.balance() == 5  # 定價 50 → 實收 49；4 筆共 196 × 3% = 5.88，不看上游成本
     h.upstream.usage_extra = {"cost": 0}
     assert (await post_chat(h, other, chat_body(stream=True))).status_code == 200
-    assert await h.balance("bob@example.com") == 1_000_000 - 4 * 50 + 5
+    assert await h.balance("bob@example.com") == 1_000_000 - 4 * 49 + 1
     data = await summary(h.client, alice)
-    assert data["earned_usd"] == data["this_month_usd"] == "0.000002"
-    assert data["invited"] == len(data["commissions"]) == 1
+    assert data["earned_usd"] == data["this_month_usd"] == "0.000005"
+    assert data["invited"] == 1 and len(data["commissions"]) == 4
     assert set(data["commissions"][0]) == {"created_at", "amount_usd", "rate_percent"}
     assert "bob@" not in str(data)
     ledger = (await h.client.get("/api/ledger", headers=auth(alice))).json()
-    assert len(ledger) == 1 and ledger[0]["kind"] == "referral" and ledger[0]["ref"] == ""
+    assert len(ledger) == 4 and {(e["kind"], e["ref"]) for e in ledger} == {("referral", "")}
     async with h.sm() as s:
-        usage_id = await s.scalar(select(ReferralCommission.usage_id).where(ReferralCommission.inviter_id == 1))
-        assert await s.scalar(select(Ledger.ref).where(Ledger.user_id == 1)) == f"usage:{usage_id}"
+        usage_ids = await s.scalars(select(ReferralCommission.usage_id).where(ReferralCommission.inviter_id == 1))
+        refs = await s.scalars(select(Ledger.ref).where(Ledger.user_id == 1))
+        assert set(refs) == {f"usage:{i}" for i in usage_ids}
 
 
-async def test_review_uses_final_margin_and_original_terms_once(h):
+async def test_review_uses_final_charge_and_original_terms_once(h):
     owner, _, args = await invited(h)
     ids = [await place_hold(h.sm, **args) for _ in range(4)]
     h.app.state.settings.referral_rate_bp = 0
@@ -119,9 +120,9 @@ async def test_review_uses_final_margin_and_original_terms_once(h):
         with pytest.raises(AlreadyResolvedError):
             async with h.sm.begin() as s:
                 await resolve_usage(s, uid, net_cost_micro=net, note="retry")
-    assert await h.balance() == 40 + 70
+    assert await h.balance() == 70 + 0 + 100 + 100  # 上游成本不明也照發
     assert await h.balance("bob@example.com") == 1_000_000 - 2700
-    assert [c["rate_percent"] for c in (await summary(h.client, owner))["commissions"]] == ["10", "10"]
+    assert [c["rate_percent"] for c in (await summary(h.client, owner))["commissions"]] == ["10"] * 3
 
 
 async def test_replay_after_restart_keeps_hold_terms_and_never_double_pays(h, tmp_path, monkeypatch):
@@ -133,7 +134,7 @@ async def test_replay_after_restart_keeps_hold_terms_and_never_double_pays(h, tm
     for _ in range(2):
         persist_settlement_intent(h.sm, intent)
         await h.restart()
-        assert await h.balance() == 50
+        assert await h.balance() == 60
     assert await h.balance("bob@example.com") == 999400
 
 
@@ -162,12 +163,9 @@ async def test_failed_award_rolls_back_both_balances_and_monthly_limit(h, monkey
         assert (await s.scalars(select(ReferralCommission.amount_micro))).all() == [25]
 
 
-async def test_rate_change_during_hold_and_estimated_margin(h, monkeypatch):
+async def test_rate_change_during_hold_keeps_old_rate(h, monkeypatch):
     await h.add_model()
     _, key, _ = await invited(h)
-    model = h.app.state.settings.models["gpt-test"]
-    model.cost_input_price_micro = 1_000_000
-    model.cost_output_price_micro = 1_000_000
     original = billing.change_balance
 
     async def pause_awards(session, user_id, delta, kind, ref, **kwargs):
@@ -178,7 +176,7 @@ async def test_rate_change_during_hold_and_estimated_margin(h, monkeypatch):
     monkeypatch.setattr(billing, "change_balance", pause_awards)
     for _ in range(2):
         assert (await post_chat(h, key, chat_body())).status_code == 200
-    assert await h.balance() == 2  # 只有第一筆：(實收 50 - 估計成本 30) × 原比例 10%
+    assert await h.balance() == 1  # 只有第一筆 49 × 3%；第二筆也發的話會是 2
 
 
 async def test_monthly_limit_serializes_friends_and_resets_at_taiwan_midnight(h, monkeypatch):
@@ -213,7 +211,7 @@ async def test_admin_rate_persists_applies_to_new_usage_and_matches_profit(ah):
                          json={"usd": "1", "operation_id": "ref-test-001"})).status_code == 200
     key = (await c.post("/api/keys", headers=auth(bob), json={"name": "test"})).json()["key"]
     ah.upstream.usage_extra = {"cost": 0.000010}
-    assert (await chat(ah, key)).status_code == 200  # 預設 10%，毛利 40 → 4
+    assert (await chat(ah, key)).status_code == 200  # 預設 3%：49 × 3% = 1.47 → 1
     async with ah.app.state.sessionmaker.begin() as s:
         usage = await s.scalar(select(UsageLog))
         usage.created_at = utcnow() - timedelta(days=2)
@@ -228,37 +226,20 @@ async def test_admin_rate_persists_applies_to_new_usage_and_matches_profit(ah):
     assert load_settings(ah.path).referral_rate_bp == 0
     assert ah.text().count("[referral]") == 1 and "# 開頭的註解" in ah.text()
     data = await summary(c, alice)
-    assert data["rate_percent"] == "0" and data["earned_usd"] == "0.000009"
-    assert [r["rate_percent"] for r in data["commissions"]] == ["12.5", "10"]
+    assert data["rate_percent"] == "0" and data["earned_usd"] == "0.000007"
+    assert [r["rate_percent"] for r in data["commissions"]] == ["12.5", "3"]
     assert (await c.get(url)).json()["paid_usd"] == data["earned_usd"]
     today, week, _ = (await c.get("/admin/api/revenue")).json()["periods"]
-    assert today["total"]["referral"] == "0.000005" and today["total"]["net_profit"] == "0.000075"
-    assert week["total"]["referral"] == "0.000009" and week["total"]["net_profit"] == "0.000111"
+    assert today["total"]["referral"] == "0.000006" and today["total"]["net_profit"] == "0.000072"
+    assert week["total"]["referral"] == "0.000007" and week["total"]["net_profit"] == "0.000110"
     original = ah.path.read_bytes()
     for values in ({"rate_percent": ""}, {"rate_percent": "100.01"}, {"rate_percent": "0.001"},
+                   {"discount_percent": ""}, {"discount_percent": "50.01"}, {"discount_percent": "-1"},
                    {"rate_percent": "NaN"}, {"monthly_cap_usd": "0"}, {"monthly_cap_usd": "1e9999999"},
                    {"monthly_cap_usd": "0.0000001"}, {"invite_code": "not-a-setting"}):
         assert (await c.put(url, json={"values": values}, headers=ADMIN)).status_code == 400
     assert ah.path.read_bytes() == original
     assert (await c.get(url)).json()["rate_percent"] == "0"
-
-
-async def test_go_plan_allowance_counts_as_upstream_cost(h):
-    await h.add_model()
-    _, key, args = await invited(h)
-    # 實收 50：方案額度 30 → 毛利 20 → 回饋 2；額度 ≥ 實收 → 沒有毛利，不發
-    for extra in ({"cost": 0, "opencode": {"allowance": 0.00003}},
-                  {"cost": 0, "opencode": {"allowance": 0.00005}},
-                  {"cost": 0.00001, "opencode": {"allowance": 0.00004}}):
-        h.upstream.usage_extra = extra
-        assert (await post_chat(h, key, chat_body())).status_code == 200
-    assert await h.balance() == 2
-    # 待核結案也要扣額度：淨實收 700 - 成本 300 - 額度 200 = 200 → 20
-    usage_id = await place_hold(h.sm, **args)
-    assert await settle(h.sm, usage_id, status="interrupted", cost=1000, upstream_cost=300, upstream_allowance=200)
-    async with h.sm.begin() as s:
-        await resolve_usage(s, usage_id, net_cost_micro=700, note="verified")
-    assert await h.balance() == 2 + 20
 
 
 async def test_admin_disables_inviter_stops_signups_and_awards(ah):
@@ -270,27 +251,29 @@ async def test_admin_disables_inviter_stops_signups_and_awards(ah):
                          json={"usd": "1", "operation_id": "ref-disable-001"})).status_code == 200
     key = (await c.post("/api/keys", headers=auth(bob), json={"name": "test"})).json()["key"]
     ah.upstream.usage_extra = {"cost": 0.000010}
-    assert (await chat(ah, key)).status_code == 200  # 毛利 40 → 4
+    assert (await chat(ah, key)).status_code == 200  # 49 × 3% = 1.47 → 1
 
     rows = (await c.get("/admin/api/referral/inviters")).json()
     assert len(rows) == 1 and rows[0]["user_id"] == alice_id and rows[0]["active"] is True
-    assert rows[0]["paid_usd"] == "0.000004" and rows[0]["code"] == code
+    assert rows[0]["paid_usd"] == "0.000001" and rows[0]["code"] == code
     assert [i["email"] for i in rows[0]["invitees"]] == ["bob@example.com"]
 
     url = f"/admin/api/referral/inviters/{alice_id}"
     assert (await c.put(url, json={"active": False})).status_code == 403
     assert (await c.put("/admin/api/referral/inviters/999", json={"active": False}, headers=ADMIN)).status_code == 404
     assert (await c.put(url, json={"active": False}, headers=ADMIN)).status_code == 200
-    assert (await chat(ah, key)).status_code == 200  # 停用中：不發
+    assert (await chat(ah, key)).status_code == 200  # 停用中：不發回饋也不打折
     await register(c, code, "carol@example.com", expected=403)
     data = await summary(c, alice)
-    assert data["code_active"] is False and data["earned_usd"] == "0.000004"
+    assert data["code_active"] is False and data["earned_usd"] == "0.000001"
     assert (await c.get("/admin/api/referral/inviters")).json()[0]["active"] is False
 
     assert (await c.put(url, json={"active": True}, headers=ADMIN)).status_code == 200
     assert (await chat(ah, key)).status_code == 200  # 恢復後照發，停用期間不補
     data = await summary(c, alice)
-    assert data["code_active"] is True and data["earned_usd"] == "0.000008"
+    assert data["code_active"] is True and data["earned_usd"] == "0.000002"
+    async with ah.app.state.sessionmaker() as s:
+        assert (await s.scalars(select(UsageLog.cost_micro).order_by(UsageLog.id))).all() == [49, 50, 49]
 
 
 async def test_admin_user_list_shows_inviter_email(ah):
@@ -301,3 +284,87 @@ async def test_admin_user_list_shows_inviter_email(ah):
     users = (await ah.client.get("/admin/api/users")).json()
     assert {u["email"]: u["inviter_email"] for u in users} == {
         "owner@example.com": None, "friend@example.com": "owner@example.com"}
+
+
+async def test_discount_covers_every_billing_type_and_large_amounts(h):
+    """對話按 token、圖片按張、語音按預扣收費：都打 98 折，預扣也是；沒有推薦人的照原價。"""
+    await h.add_model(input_price=100_000_000, output_price=200_000_000)
+    await h.add_model("painter", kind="image", input_price=None, output_price=None, image_price=40_000)
+    await h.add_model("voice", kind="speech", input_price=100_000_000, output_price=None)
+    owner, key, _ = await invited(h)
+    await h.credit("alice@example.com", 1_000_000)
+    own_key = await h.create_key(owner)
+    for k in (own_key, key):
+        assert (await post_chat(h, k, chat_body())).status_code == 200
+        for path, body in (("/v1/images/generations", {"model": "painter", "prompt": "cat"}),
+                           ("/v1/audio/speech", {"model": "voice", "input": "x" * 100, "voice": "a"})):
+            assert (await h.client.post(path, headers=auth(k), json=body)).status_code == 200
+    async with h.sm() as s:
+        rows = (await s.execute(select(UsageLog.cost_micro, UsageLog.hold_micro, UsageLog.status)
+                                .order_by(UsageLog.id))).all()
+    full, friend = rows[:3], rows[3:]
+    assert {r.status for r in rows} == {"ok"}
+    assert [r.cost_micro for r in full] == [5000, 40_000, 10_000]
+    assert [r.cost_micro for r in friend] == [4900, 39_200, 9800]
+    assert [r.hold_micro for r in friend] == [billing.apply_discount(r.hold_micro, 200) for r in full]
+    assert await h.balance() == 1_000_000 - 55_000 + 53_900 * 3 // 100
+
+
+def test_discount_rounds_up_and_never_becomes_free():
+    assert [billing.apply_discount(n, 200) for n in (0, 1, 50, 51, 100)] == [0, 1, 49, 50, 98]
+
+
+async def test_register_without_code_then_backfill_once(h):
+    alice = await h.register_login()
+    code = (await summary(h.client, alice))["code"]
+    await h.add_model()
+    bob, uid = await register(h.client, "")
+    data = await summary(h.client, bob)
+    assert not data["has_inviter"] and not data["discount_active"] and data["backfill_until"]
+    key = await h.create_key(bob)
+    await h.credit("bob@example.com", 1000)
+    assert (await post_chat(h, key, chat_body())).status_code == 200
+
+    async def fill(token, value):
+        return await h.client.post("/api/referral/inviter", headers=auth(token), json={"invite_code": value})
+
+    assert (await h.client.post("/api/referral/inviter", json={"invite_code": code})).status_code == 401
+    assert (await fill(bob, data["code"])).status_code == 400  # 自己的碼
+    assert (await fill(bob, "WRONGWRONGWR")).status_code == 400
+    results = await asyncio.gather(*(fill(bob, f" {code.lower()} ") for _ in range(3)))
+    assert sorted(r.status_code for r in results) == [201, 409, 409]
+    data = await summary(h.client, bob)
+    assert data["has_inviter"] and data["discount_active"] and data["backfill_until"] is None
+    assert (await fill(alice, data["code"])).status_code == 400  # 不能互相推薦
+    assert await h.balance() == 0  # 補填前的消費不回溯
+    assert (await post_chat(h, key, chat_body())).status_code == 200
+    assert await h.balance("bob@example.com") == 1000 - 50 - 49
+    assert await h.balance() == 1
+
+
+async def test_backfill_deadline_and_guessing_lock(h, monkeypatch):
+    alice = await h.register_login()
+    code = (await summary(h.client, alice))["code"]
+    bob, uid = await register(h.client, "")
+    async def fill(value):
+        r = await h.client.post("/api/referral/inviter", headers=auth(bob), json={"invite_code": value})
+        return r.status_code
+    async with h.sm.begin() as s:
+        user = await s.get(User, uid)
+        created, user.created_at = user.created_at, user.created_at - timedelta(days=7)
+    assert await fill(code) == 403
+    assert (await summary(h.client, bob))["backfill_until"] is None
+    async with h.sm.begin() as s:
+        (await s.get(User, uid)).created_at = created - timedelta(days=6, hours=23)
+    assert [await fill("WRONGWRONGWR") for _ in range(6)] == [400] * 5 + [429]
+    assert await fill(code) == 429
+
+
+async def test_open_signup_is_limited_per_ip_but_codes_still_work(h):
+    offer = (await h.client.get("/api/referral/offer")).json()
+    assert (offer["rate_percent"], offer["discount_percent"], offer["registration_open"]) == ("3", "2", True)
+    for i in range(5):
+        await register(h.client, "", f"u{i}@example.com")
+    await register(h.client, "", "u6@example.com", expected=429)
+    await register(h.client, INVITE, "u7@example.com")
+    await register(h.client, "wrong-code-123", "u8@example.com", expected=403)

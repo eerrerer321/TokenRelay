@@ -609,25 +609,30 @@ $("revenue-refresh").addEventListener("click", () => guarded(loadRevenue));
 
 function previewReferral() {
   const rate = $("ref-rate").value.trim().replace(/%$/, "").trim();
+  const discount = $("ref-discount").value.trim().replace(/%$/, "").trim();
   const cap = toMicro($("ref-cap").value.trim() || "20");
-  const valid = /^\d{1,3}(\.\d{1,2})?$/.test(rate) && Number(rate) <= 100 && cap > 0;
+  const percent = /^\d{1,3}(\.\d{1,2})?$/;
+  const valid = percent.test(rate) && Number(rate) <= 100 && percent.test(discount) && Number(discount) <= 50 && cap > 0;
+  const paid = Math.round(10_000_000 * (1 - Number(discount) / 100));
+  const reward = Math.min(cap, Math.floor(paid * Number(rate) / 100));
   $("ref-preview").textContent = valid
-    ? `試算：朋友實付 10 美元，上游成本 8 美元。假設本月尚未領取，邀請人可得 ${
-        fromMicro(Math.min(cap, Math.round(Number(rate) * 20000)))} 美元。`
-    : "請確認回饋比例與每月上限。";
+    ? `試算：朋友用掉定價 10 美元，實際扣款 ${fromMicro(paid)}，推薦人得 ${fromMicro(reward)}，你實收 ${
+        fromMicro(paid - reward)} 美元（還沒扣上游成本，假設推薦人本月尚未領取）。`
+    : "請確認回饋比例、折扣與每月上限。";
 }
 
-for (const id of ["ref-rate", "ref-cap"]) $(id).addEventListener("input", previewReferral);
+for (const id of ["ref-rate", "ref-discount", "ref-cap"]) $(id).addEventListener("input", previewReferral);
 
 function renderReferral(d) {
   $("referral-readonly").classList.toggle("d-none", d.editable);
-  $("referral-save").disabled = $("ref-rate").disabled = $("ref-cap").disabled = !d.editable;
+  $("referral-save").disabled = $("ref-rate").disabled = $("ref-discount").disabled = $("ref-cap").disabled = !d.editable;
   $("ref-paid").textContent = money(d.paid_usd);
   $("ref-month").textContent = money(d.this_month_usd);
   $("ref-invited").textContent = d.invited;
-  $("ref-current").textContent = d.rate_percent + "%";
-  $("ref-registration").textContent = d.registration_open ? "已開放邀請註冊" : "新帳號註冊已關閉";
+  $("ref-current").textContent = `${d.rate_percent}%／折扣 ${d.discount_percent}%`;
+  $("ref-registration").textContent = d.registration_open ? "已開放註冊（邀請碼選填）" : "新帳號註冊已關閉";
   $("ref-rate").value = d.rate_percent;
+  $("ref-discount").value = d.discount_percent;
   $("ref-cap").value = d.monthly_cap_usd === null ? "" : trimPrice(d.monthly_cap_usd);
   previewReferral();
 }
@@ -636,7 +641,7 @@ let referralBusy = false;
 async function loadReferral() {
   if (referralBusy) return;
   referralBusy = true;
-  $("referral-save").disabled = $("ref-rate").disabled = $("ref-cap").disabled = true;
+  $("referral-save").disabled = $("ref-rate").disabled = $("ref-discount").disabled = $("ref-cap").disabled = true;
   try {
     renderReferral(await api("/admin/api/referral"));
   } finally {
@@ -648,14 +653,14 @@ $("referral-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if (referralBusy || $("referral-save").disabled) return;
   guarded(async () => {
-    const values = { rate_percent: $("ref-rate").value.trim(), monthly_cap_usd: $("ref-cap").value.trim() };
+    const values = { rate_percent: $("ref-rate").value.trim(), discount_percent: $("ref-discount").value.trim(), monthly_cap_usd: $("ref-cap").value.trim() };
     referralBusy = true;
-    $("referral-save").disabled = $("ref-rate").disabled = $("ref-cap").disabled = true;
+    $("referral-save").disabled = $("ref-rate").disabled = $("ref-discount").disabled = $("ref-cap").disabled = true;
     try {
       renderReferral(await api("/admin/api/referral", { method: "PUT", body: { values } }));
       showAlert("已儲存，從下一筆預扣開始套用新設定。", "success");
     } catch (error) {
-      $("referral-save").disabled = $("ref-rate").disabled = $("ref-cap").disabled = false;
+      $("referral-save").disabled = $("ref-rate").disabled = $("ref-discount").disabled = $("ref-cap").disabled = false;
       throw error;
     } finally {
       referralBusy = false;
@@ -685,8 +690,8 @@ async function loadInviters() {
 
 function toggleInviter(row, button) {
   const message = row.active
-    ? `確定要停用 ${row.email} 的邀請碼？\n別人不能再用這組碼註冊，他邀請的 ${row.invitees.length} 個帳號之後的消費也不再發回饋。已發的不會追回。`
-    : `確定要恢復 ${row.email} 的邀請碼？只從之後的消費開始發回饋，停用期間的不補發。`;
+    ? `確定要停用 ${row.email} 的邀請碼？\n別人不能再用這組碼註冊，他邀請的 ${row.invitees.length} 個帳號之後的消費也不再發回饋、不再打折。已發的不會追回。`
+    : `確定要恢復 ${row.email} 的邀請碼？只從之後的消費開始發回饋和打折，停用期間的不補發。`;
   if (!confirm(message)) return;
   button.disabled = true;
   guarded(async () => {

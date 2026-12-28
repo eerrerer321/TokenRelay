@@ -53,6 +53,11 @@ def calc_cost(prompt_tokens: int, completion_tokens: int, input_price_micro: int
     return -(-total // MICRO)
 
 
+def apply_discount(amount: int, discount_bp: int) -> int:
+    """打折後的金額，不足 1 micro-USD 無條件進位（同 calc_cost，避免極小的請求變成免費）。"""
+    return -(-amount * (10_000 - discount_bp) // 10_000)
+
+
 def estimate_hold(
     body_bytes: int, image_count: int, image_tokens: int, output_cap: int, input_price_micro: int,
     output_price_micro: int, *, has_tools: bool = False,
@@ -157,18 +162,13 @@ async def upstream_spend_today(session: AsyncSession) -> int:
 
 
 async def accrue_referral(
-    session: AsyncSession, usage_id: int, *, invitee_id: int, cost: int, upstream_cost: int | None,
-    upstream_allowance: int | None = None,
+    session: AsyncSession, usage_id: int, *, invitee_id: int, cost: int,
 ) -> int:
-    """呼叫端已鎖住用量。正常結算或待核結案擇一，依最終實收及預扣時的條件發放。
+    """呼叫端已鎖住用量。正常結算或待核結案擇一，依朋友最終實付（折扣後）及預扣時的條件發放。
 
-    opencode Go 方案額度內上游回報 cost=0，但額度是月費買的：用掉的額度（allowance）也算成本，
-    否則毛利會被算成整筆實收。
+    不看上游成本：比例必須小於站方的利潤率，否則會賠錢，由站長設定時自己把關。
     """
-    if upstream_cost is None or upstream_cost < 0 or (upstream_allowance or 0) < 0:
-        return 0
-    upstream_cost += upstream_allowance or 0
-    if cost <= upstream_cost:
+    if cost <= 0:
         return 0
     terms = await session.get(ReferralTerms, usage_id)
     if terms is None or not 0 < terms.rate_bp <= 10_000:
@@ -193,8 +193,7 @@ async def accrue_referral(
         paid = await monthly_earned_micro(session, inviter_id, start)
         month = ReferralMonth(inviter_id=inviter_id, month_start=start, paid_micro=paid, remainder=0)
         session.add(month)
-    profit = cost - upstream_cost
-    amount, remainder = divmod(profit * terms.rate_bp + month.remainder, 10_000)
+    amount, remainder = divmod(cost * terms.rate_bp + month.remainder, 10_000)
     if terms.monthly_cap_micro is not None:
         remaining = terms.monthly_cap_micro - month.paid_micro
         if remaining <= 0:
@@ -206,7 +205,7 @@ async def accrue_referral(
         return 0
     month.paid_micro += amount
     session.add(ReferralCommission(usage_id=usage_id, inviter_id=inviter_id, invitee_id=invitee_id,
-                                   base_micro=profit, rate_bp=terms.rate_bp, amount_micro=amount, created_at=now))
+                                   base_micro=cost, rate_bp=terms.rate_bp, amount_micro=amount, created_at=now))
     if not await change_balance(session, inviter_id, amount, "referral", f"usage:{usage_id}"):
         raise RuntimeError("找不到邀請人，無法發放邀請回饋")
     return amount
@@ -347,10 +346,7 @@ async def settle(
             await save_referral_terms(session, usage_id, user_id, referral_rate_bp, referral_monthly_cap_micro)
             await session.flush()
         if effective_status == "ok":
-            await accrue_referral(
-                session, usage_id, invitee_id=user_id, cost=effective_cost, upstream_cost=upstream_cost,
-                upstream_allowance=upstream_allowance,
-            )
+            await accrue_referral(session, usage_id, invitee_id=user_id, cost=effective_cost)
     return True
 
 

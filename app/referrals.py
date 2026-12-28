@@ -5,18 +5,21 @@
 """
 
 import secrets
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.db import utcnow
 from app.models import Referral, ReferralCode, ReferralCommission, User
 
 # 去掉容易看錯的 I、O、0、1，方便使用者手動輸入
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LENGTH = 12  # 32^12 ≈ 2^60，換 IP 也猜不完
 _CODE_ATTEMPTS = 5
+BACKFILL_WINDOW = timedelta(days=7)  # 註冊時沒填邀請碼，之後多久內可以補填
 
 
 def normalize_code(value: str) -> str:
@@ -75,6 +78,22 @@ async def attach(session: AsyncSession, invitee_id: int, inviter_id: int) -> Non
     if inviter_id == invitee_id:
         raise ValueError("不能使用自己的邀請碼")
     session.add(Referral(invitee_id=invitee_id, inviter_id=inviter_id))
+
+
+async def inviter_active(session: AsyncSession, invitee_id: int) -> bool | None:
+    """推薦人的邀請碼是否有效；沒有推薦人回 None。"""
+    row = (await session.execute(
+        select(ReferralCode.is_active).select_from(Referral)
+        .outerjoin(ReferralCode, ReferralCode.user_id == Referral.inviter_id)
+        .where(Referral.invitee_id == invitee_id)
+    )).first()
+    return None if row is None else bool(row.is_active)
+
+
+def backfill_deadline(created_at: datetime) -> datetime | None:
+    """補填邀請碼的期限（UTC）；已過期回 None。"""
+    deadline = created_at + BACKFILL_WINDOW
+    return deadline if utcnow() < deadline else None
 
 
 async def invited_count(session: AsyncSession, inviter_id: int) -> int:

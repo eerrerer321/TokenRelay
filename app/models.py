@@ -164,7 +164,7 @@ class Referral(Base):
 class ReferralCommission(Base):
     """每一筆消費分給邀請人的回饋。
 
-    usage_id 唯一：結算重試不會重複給。rate_bp 是當時的比例（basis point，1000 = 10%），
+    usage_id 唯一：結算重試不會重複給。rate_bp 是當時的比例（basis point，300 = 3%），
     之後調整比例不會改到歷史。reversed_micro 是退款時追回的金額。
     """
 
@@ -174,7 +174,7 @@ class ReferralCommission(Base):
     usage_id: Mapped[int] = mapped_column(ForeignKey("usage_logs.id"), unique=True)
     inviter_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     invitee_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    base_micro: Mapped[int] = mapped_column(BigInteger)  # 站方毛利（實收 - 上游花費）
+    base_micro: Mapped[int] = mapped_column(BigInteger)  # 計算回饋的基礎：朋友的實際扣款（舊版是站方毛利）
     rate_bp: Mapped[int]  # 當時的比例
     amount_micro: Mapped[int] = mapped_column(BigInteger)  # 實際發出的回饋
     reversed_micro: Mapped[int] = mapped_column(BigInteger, default=0)  # 退款追回

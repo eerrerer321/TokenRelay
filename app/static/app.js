@@ -297,6 +297,16 @@ for (const id of ["tab-login", "tab-register"]) {
   });
 }
 
+// 折扣百分比 → 「98 折」「9 折」
+const zhe = (percent) => `${String(100 - Number(percent)).replace(/^(\d)0$/, "$1")} 折`;
+
+// 註冊頁的優惠說明：比例由後台設定，抓不到就不顯示，不影響註冊
+fetch("/api/referral/offer").then((r) => (r.ok ? r.json() : null)).then((offer) => {
+  if (offer && Number(offer.discount_percent) > 0) {
+    $("reg-offer").textContent = `填朋友的邀請碼，每次消費享 ${zhe(offer.discount_percent)}。`;
+  }
+}).catch(() => {});
+
 $("tab-register").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
@@ -379,7 +389,9 @@ async function loadOverview() {
 const MODEL_KINDS = { chat: "對話", embedding: "embeddings", image: "產生圖片", speech: "文字轉語音" };
 
 async function loadModels() {
-  const rows = await api("/api/models");
+  const [rows, referral] = await Promise.all([api("/api/models"), api("/api/referral")]);
+  $("model-discount").textContent = `你有推薦人，實際扣款是上列價格的 ${zhe(referral.discount_percent)}。`;
+  $("model-discount").classList.toggle("d-none", !referral.discount_active);
   const tbody = $("model-list");
   if (!rows.length) return emptyRow(tbody, 8, "站長還沒開放任何模型");
   const price = (v) => el("td", { class: "text-end font-monospace" }, v ?? "—");
@@ -795,6 +807,13 @@ async function loadReferral() {
   $("ref-copy").disabled = !data.registration_open || !data.code_active;
   $("ref-code").value = data.code;
   $("ref-rate").textContent = data.rate_percent;
+  const offer = Number(data.discount_percent) > 0 ? zhe(data.discount_percent) : "原價";
+  $("ref-discount").textContent = offer;
+  $("ref-my-discount").textContent = `你有推薦人，每次消費享 ${offer}，扣款時直接折抵。`;
+  $("ref-my-discount").classList.toggle("d-none", !data.discount_active);
+  $("ref-backfill-offer").textContent = offer;
+  $("ref-backfill-until").textContent = data.backfill_until ? fmtTime(data.backfill_until) : "";
+  $("ref-backfill").classList.toggle("d-none", !data.backfill_until);
   $("ref-invited").textContent = data.invited;
   $("ref-earned").textContent = "$" + data.earned_usd;
   $("ref-month").textContent = "$" + data.this_month_usd;
@@ -808,6 +827,17 @@ async function loadReferral() {
       c.amount_usd),
   )));
 }
+
+$("ref-backfill").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  submitOnce(form, async () => {
+    await api("/api/referral/inviter", { method: "POST", body: { invite_code: form.invite_code.value } });
+    form.reset();
+    showAlert("已補填邀請碼，從下一次請求開始享折扣。", "success");
+    await loadReferral();
+  });
+});
 
 // ---------------------------------------------------------------- API Key
 
@@ -1146,6 +1176,7 @@ function clearPrivateView() {
   $("setup-model").replaceChildren();
   renderSetup();
   $("ref-code").value = "";
+  $("ref-inviter-code").value = "";
   $("ref-details").classList.add("d-none");
   $("order-card").classList.add("d-none");
   $("order-empty").classList.remove("d-none");
@@ -1153,7 +1184,7 @@ function clearPrivateView() {
   for (const row of document.querySelectorAll("[data-view] tbody")) row.replaceChildren();
   for (const id of ["nav-email", "nav-balance", "overview-balance", "order-id", "order-address",
     "order-amount", "order-contract", "order-status", "order-countdown", "ref-status", "ref-rate", "ref-cap",
-    "ref-earned", "ref-invited", "ref-month"]) {
+    "ref-earned", "ref-invited", "ref-month", "ref-my-discount", "model-discount"]) {
     $(id).textContent = "";
   }
   currentOrder = null;

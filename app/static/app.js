@@ -495,24 +495,34 @@ function opencodeInstallScript(model, efforts) {
   ].join("\n");
 }
 
-function hermesConfig() {
+// Hermes 預設送 medium；模型不支援時它會改送較弱的 low，但上游是把 medium 當成更強的那級，所以補上對應的預設
+const hermesDefaultEffort = (efforts) => efforts?.length && !efforts.includes("medium")
+  ? ["high", "xhigh", "max"].find((e) => efforts.includes(e)) : undefined;
+
+function hermesConfig(model, efforts) {
+  const effort = hermesDefaultEffort(efforts);
   return [
     "providers:",
     "  tokenrelay:",
     `    base_url: ${JSON.stringify(location.origin + "/v1")}`,
     '    key_env: "RELAY_API_KEY"',
     '    transport: "chat_completions"',
+    ...(efforts?.length ? ["    models:", `      ${JSON.stringify(model)}:`, `        reasoning_efforts: [${efforts.join(", ")}]`] : []),
+    ...(effort ? ["agent:", "  reasoning_overrides:", `    ${JSON.stringify(model)}: ${effort}`] : []),
   ].join("\n");
 }
 
 const hermesRun = (model) => `hermes -m ${model} --provider tokenrelay`;
 
-function hermesInstallScript(model) {
+function hermesInstallScript(model, efforts) {
   // 用 hermes 自己的指令改 config.yaml，只新增供應商，不動已經設好的預設模型
   const set = (key, value) => [
-    `  hermes config set providers.tokenrelay.${key} ${psQuote(value)} | Out-Null`,
+    `  hermes config set ${psQuote(key)} ${psQuote(value)} | Out-Null`,
     "  if ($LASTEXITCODE -ne 0) { throw 'hermes config set 失敗，請展開下方手動設定。' }",
   ];
+  const modelKey = model.replaceAll(".", "\\."); // hermes 用「.」分階層，模型名稱裡的點要跳脫
+  const effort = hermesDefaultEffort(efforts);
+  const overrideKey = psQuote("agent.reasoning_overrides." + modelKey);
   return [
     "& {",
     "  $ErrorActionPreference = 'Stop'",
@@ -526,12 +536,19 @@ function hermesInstallScript(model) {
     "  $envOut = @($envLines | Where-Object { $_ -notmatch '^\\s*RELAY_API_KEY\\s*=' }) + \"RELAY_API_KEY=$apiKey\"",
     `  ${psWriteUtf8NoBom("$envFile", "($envOut -join [Environment]::NewLine) + [Environment]::NewLine")}`,
     "  $apiKey = $null",
-    ...set("base_url", location.origin + "/v1"),
-    ...set("key_env", "RELAY_API_KEY"),
-    ...set("transport", "chat_completions"),
+    ...set("providers.tokenrelay.base_url", location.origin + "/v1"),
+    ...set("providers.tokenrelay.key_env", "RELAY_API_KEY"),
+    ...set("providers.tokenrelay.transport", "chat_completions"),
+    ...(efforts?.length ? set(`providers.tokenrelay.models.${modelKey}.reasoning_efforts`, `[${efforts.join(", ")}]`) : []),
     // 全新安裝還沒選過模型時，hermes 會先跳設定精靈；只有這種情況才設成預設
     "  $ErrorActionPreference = 'Continue'; hermes config get model.default 2>$null | Out-Null",
     `  if ($LASTEXITCODE -ne 0) { hermes config set model.provider tokenrelay | Out-Null; hermes config set model.default ${psQuote(model)} | Out-Null }`,
+    // 使用者自己選過的強度不動
+    ...(effort ? [
+      `  hermes config get ${overrideKey} 2>$null | Out-Null; $hasOverride = $LASTEXITCODE -eq 0`,
+      "  $effort = \"$(hermes config get agent.reasoning_effort 2>$null)\".Trim()",
+      `  if (-not $hasOverride -and $effort -in '', 'medium') { hermes config set ${overrideKey} ${effort} | Out-Null }`,
+    ] : []),
     `  Write-Host ('完成！已更新 ' + $dir + ' 的 config.yaml 與 .env。請執行 ' + ${psQuote(hermesRun(model))}) -ForegroundColor Green`,
     "}",
   ].join("\n");
@@ -631,8 +648,8 @@ function renderSetup(status = "") {
   }, null, 2) : "";
   $("setup-opencode-cmd").textContent = model ? opencodeInstallScript(model.name, model.efforts) : "";
   $("setup-opencode").textContent = model ? opencodeConfig(model.name, model.efforts) : "";
-  $("setup-hermes-cmd").textContent = model ? hermesInstallScript(model.name) : "";
-  $("setup-hermes").textContent = model ? hermesConfig() : "";
+  $("setup-hermes-cmd").textContent = model ? hermesInstallScript(model.name, model.efforts) : "";
+  $("setup-hermes").textContent = model ? hermesConfig(model.name, model.efforts) : "";
   $("setup-hermes-run").textContent = model ? hermesRun(model.name) : "";
   $("setup-codex-cmd").textContent = codex ? codexInstallScript(model.name) : "";
   $("setup-codex").textContent = codex ? codexConfig(model.name) : "";

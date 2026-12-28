@@ -554,12 +554,14 @@ function hermesInstallScript(model, efforts) {
   ].join("\n");
 }
 
-function codexConfig(model) {
+function codexConfig(model, efforts) {
   // TOML 的字串跟 JSON 字串寫法相容，直接用 JSON.stringify 處理引號
   return [
     `model = ${JSON.stringify(model)}`,
     'model_provider = "relay"',
     'web_search = "disabled"',
+    // 不寫的話會沿用主設定裡給 GPT 用的強度，例如 persistent 會變成完全不思考
+    ...(efforts?.includes("high") ? ['model_reasoning_effort = "high"'] : []),
     "",
     "[model_providers.relay]",
     'name = "AI 模型轉發站"',
@@ -569,7 +571,7 @@ function codexConfig(model) {
   ].join("\n");
 }
 
-function codexInstallScript(model) {
+function codexInstallScript(model, efforts) {
   // 只寫獨立的 profile 檔，不碰 config.toml：使用者原本的 ChatGPT 登入和 GPT 模型才不會受影響
   return [
     "& {",
@@ -578,7 +580,7 @@ function codexInstallScript(model) {
     "  $dir = Join-Path $env:USERPROFILE '.codex'",
     "  New-Item -ItemType Directory -Force -Path $dir | Out-Null",
     "  $file = Join-Path $dir 'relay.config.toml'",
-    `  $out = @(${codexConfig(model).split("\n").map(psQuote).join(", ")})`,
+    `  $out = @(${codexConfig(model, efforts).split("\n").map(psQuote).join(", ")})`,
     "  if (Test-Path $file) { Copy-Item -LiteralPath $file -Destination \"$file.bak\" -Force; Write-Host \"已備份：$file.bak\" }",
     `  ${psWriteUtf8NoBom("$file", "($out -join [Environment]::NewLine) + [Environment]::NewLine")}`,
     "  [Environment]::SetEnvironmentVariable('RELAY_API_KEY', $apiKey, 'User')",
@@ -651,8 +653,8 @@ function renderSetup(status = "") {
   $("setup-hermes-cmd").textContent = model ? hermesInstallScript(model.name, model.efforts) : "";
   $("setup-hermes").textContent = model ? hermesConfig(model.name, model.efforts) : "";
   $("setup-hermes-run").textContent = model ? hermesRun(model.name) : "";
-  $("setup-codex-cmd").textContent = codex ? codexInstallScript(model.name) : "";
-  $("setup-codex").textContent = codex ? codexConfig(model.name) : "";
+  $("setup-codex-cmd").textContent = codex ? codexInstallScript(model.name, model.efforts) : "";
+  $("setup-codex").textContent = codex ? codexConfig(model.name, model.efforts) : "";
   $("setup-claude-cmd").textContent = claude ? claudeInstallScript(model.name) : "";
   $("setup-claude").textContent = claude ? claudeConfig(model.name) : "";
   for (const [id, supported, format] of [["codex", codex, "Responses"], ["claude", claude, "Messages"]]) {

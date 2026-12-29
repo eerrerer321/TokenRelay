@@ -28,6 +28,14 @@ def test_each_tool_keeps_its_own_key():
     assert "RELAY_CODEX_API_KEY" in codex and "RELAY_API_KEY" not in codex
 
 
+def test_image_support_is_declared_only_when_the_model_accepts_images():
+    """OpenCode 沒標明就會默默丟掉圖片（2026-12-29 用 2.5.1 實測）；不收圖的模型則不能標。"""
+    for tool, marker in (("opencode", "modalities"), ("hermes", "supports_vision")):
+        for kind in ("InstallScript", "Config"):
+            assert marker in generate(f'{tool}{kind}("m", undefined, true)')
+            assert marker not in generate(f'{tool}{kind}("m", undefined, false)')
+
+
 @pytest.mark.parametrize("model, expected", [("deepseek-v4.1-flash", "deepseek-v4.1-flash"), ("Team Model", "'Team Model'")])
 def test_hermes_command_quotes_only_when_needed(model, expected):
     assert generate(f"hermesRun({json.dumps(model)})") == f"hermes -m {expected} --provider tokenrelay"
@@ -43,7 +51,7 @@ def test_opencode_command_keeps_other_models_and_options(tmp_path):
         "tokenrelay": {"options": {"baseURL": "https://old/v1", "timeout": 5}, "models": {"old": old_model}}}}), encoding="utf-8")
 
     # 不問 key，也不能寫進真正的使用者環境變數
-    script = generate('opencodeInstallScript("new.model", ["low", "high"])')
+    script = generate('opencodeInstallScript("new.model", ["low", "high"], true)')
     script = script.replace("Read-Host '請貼上本站 API Key（輸入會隱藏，不寫入歷史）' -AsSecureString",
                             "ConvertTo-SecureString 'sk-test' -AsPlainText -Force").replace("'User')", "'Process')")
     assert "Read-Host" not in script and "'User'" not in script
@@ -57,5 +65,6 @@ def test_opencode_command_keeps_other_models_and_options(tmp_path):
     assert result["theme"] == "dark" and result["provider"]["other"] == {"name": "Other"}
     assert relay["options"] == {"baseURL": "https://relay.test/v1", "timeout": 5, "apiKey": "{env:RELAY_API_KEY}"}
     assert relay["models"] == {"old": old_model, "new.model": {"name": "new.model", "variants": {
-        "low": {"reasoningEffort": "low"}, "high": {"reasoningEffort": "high"}}}}
+        "low": {"reasoningEffort": "low"}, "high": {"reasoningEffort": "high"}},
+        "modalities": {"input": ["text", "image"], "output": ["text"]}}}
     assert len(list(config.parent.glob("*.bak"))) == 1

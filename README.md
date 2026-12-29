@@ -44,7 +44,7 @@ Copy-Item config.example.ini config.ini
 
 幾個要注意的設定：
 
-- 想開放圖片輸入，就把 `image_tokens` 設成「一張圖最多算幾 token」。數字要查上游文件的最壞情況，各家差很多；0 = 不接受圖片。
+- 想開放圖片輸入，就把 `image_tokens` 設成「一張圖最多算幾 token」。數字要查上游文件的最壞情況，各家差很多；0 = 不接受圖片。夾帶圖片的對話請求整包上限是 `[site] max_image_body_bytes`（預設 20MB），圖片以外的內容仍受 `max_body_bytes`（預設 1MB）限制。
 - `cached_input_price`：快取命中的輸入改收這個價格（不能高於 `input_price`）。長對話、agent 會一直重送前面的內容，上游（例如 DeepSeek、OpenAI）認出重複的部分會打折並回報命中數。留空 = 不打折，差價全歸站方；要不要讓利給朋友由你決定。
 - OpenAI 的新模型要把 `max_tokens_field` 改成 `max_completion_tokens`。
 - 為了避免額外計費，請求參數採白名單制（清單在 [docs/設計.md](docs/設計.md) 5.4）。朋友的工具如果送了白名單外的參數（例如 DeepSeek 的 `thinking`），會收到 400 並看到是哪個參數。確認那個參數不影響計費後，再加進 `app/relay.py` 的白名單。

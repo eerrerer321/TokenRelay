@@ -34,7 +34,7 @@ def expected_hold(raw: bytes, *, image_tokens: int = 0, max_output_tokens: int =
                         output_price_micro=2_000_000, max_output_tokens=max_output_tokens,
                         max_tokens_field="max_tokens", image_tokens=image_tokens)
     body, cap, _stream, images = prepare_upstream_body(json.loads(raw), model)
-    return estimate_hold(len(encode_upstream_body(body)), images, image_tokens, cap, 1_000_000, 2_000_000,
+    return estimate_hold(len(encode_upstream_body(body)), images.count, image_tokens, cap, 1_000_000, 2_000_000,
                          has_tools=bool(body.get("tools")))
 
 
@@ -169,6 +169,69 @@ async def test_image_request_holds_model_specific_image_tokens(h):
     hold = expected_hold(raw, image_tokens=5000)
     assert hold > 5000
     assert await h.balance() == CREDIT - hold
+
+
+INLINE_IMAGE = "A" * 2_000_000  # 直接夾帶在請求裡的圖片編碼，比「文字」的上限 1MB 還大
+DATA_URL = "data:image/png;base64," + INLINE_IMAGE
+
+
+def inline_image_requests() -> dict[str, dict]:
+    """三種格式各一個「一段文字＋一張夾帶圖片」的請求。"""
+    return {
+        "/v1/chat/completions": {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": DATA_URL}}]}]},
+        "/v1/responses": {"input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "hi"}, {"type": "input_image", "image_url": DATA_URL}]}]},
+        "/v1/messages": {"max_tokens": 100, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hi"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": INLINE_IMAGE}}]}]},
+    }
+
+
+@pytest.mark.parametrize("path", inline_image_requests())
+async def test_inline_image_is_held_per_image_not_by_file_size(h, path):
+    """圖片按張算 token：檔案再大，預扣也不能把編碼當成文字；也不受文字的大小上限限制。"""
+    key = await setup_user(h, image_tokens=2000)
+    r = await h.client.post(path, json={"model": "gpt-test", **inline_image_requests()[path]}, headers=auth(key))
+    assert r.status_code == 200, r.text
+    async with h.sm() as s:
+        hold = await s.scalar(select(UsageLog.hold_micro))
+    assert 2000 + 100 * 2 < hold < 2000 + 100 * 2 + 600  # 圖片＋輸出上限＋少量文字
+    assert INLINE_IMAGE in json.dumps(h.upstream.requests[-1]["body"])
+
+
+async def test_text_cannot_hide_as_a_free_image(h):
+    """只有真的當圖片送出的內容才不算文字：網址、工具定義、非圖片的 data: 都照字數預扣。"""
+    key = await setup_user(h, image_tokens=2000)
+    padding = "A" * 50_000
+    image = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": DATA_URL[:100]}}]}
+    fake_tool = {"type": "function", "function": {"name": "f", "parameters": {
+        "type": "image_url", "image_url": {"url": "data:image/png;base64," + padding}}}}
+    for extra in (
+        {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/" + padding}}]}]},
+        {"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:text/plain;base64," + padding}}]}]},
+        {"messages": [{"role": "user", "content": DATA_URL[:22] + padding}]},
+        {"messages": [image], "tools": [fake_tool]},
+    ):
+        assert (await post_chat(h, key, chat_body(**extra))).status_code == 200
+        async with h.sm() as s:
+            hold = await s.scalar(select(UsageLog.hold_micro).order_by(UsageLog.id.desc()).limit(1))
+        assert hold > 50_000, extra
+
+
+async def test_size_limits_with_images(h):
+    """圖片以外的內容仍是原本的上限；整個請求另有上限；其他端點不放寬。"""
+    h.app.state.settings.max_image_body_bytes = 2_500_000
+    key = await setup_user(h, image_tokens=2000)
+    messages = inline_image_requests()["/v1/chat/completions"]["messages"]
+    big_text = [*messages, {"role": "user", "content": "x" * 1_000_001}]
+    r = await post_chat(h, key, chat_body(messages=[*messages, *big_text[-1:]]))
+    assert r.status_code == 413
+    assert (await post_chat(h, key, chat_body(messages=messages * 2))).status_code == 413
+    r = await h.client.post("/v1/embeddings", json={"model": "gpt-test", "input": "x" * 1_000_001}, headers=auth(key))
+    assert r.status_code == 413
+    assert h.upstream.requests == [] and await h.balance() == CREDIT
 
 
 # ---------------------------------------------------------------- 攻擊：沒錢也想用
@@ -386,7 +449,7 @@ async def test_tiny_request_is_charged_at_least_one_micro(h):
 
 async def test_oversized_body_is_rejected(h):
     key = await setup_user(h)
-    assert (await post_chat(h, key, chat_body(padding="x" * 1_000_001))).status_code == 413
+    assert (await post_chat(h, key, chat_body(messages=[{"role": "user", "content": "x" * 1_000_001}]))).status_code == 413
     assert h.upstream.requests == []
 
 

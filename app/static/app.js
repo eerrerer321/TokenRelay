@@ -414,15 +414,20 @@ async function loadModels() {
   $("model-discount").textContent = `你已使用邀請碼，實際扣款是下表價格的 ${zhe(referral.discount_percent)}。`;
   $("model-discount").classList.toggle("d-none", !referral.discount_active);
   const tbody = $("model-list");
+  // 只列出目前有開放的類型，其他收費規則先不顯示
+  const available = new Set(rows.map((m) => (m.kind === "chat" && !m.tools ? "chat-only" : m.kind)));
+  if (rows.some((m) => m.accepts_images)) available.add("image-input");
+  for (const row of $("price-rules").querySelectorAll("[data-kind]")) row.classList.toggle("d-none", !available.has(row.dataset.kind));
   if (!rows.length) return emptyRow(tbody, 8, "站長還沒開放任何模型");
-  const price = (v) => el("td", { class: "text-end font-monospace" }, v ?? "—");
+  const short = (usd) => String(usd).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, ""); // 0.120000 → 0.12
+  const price = (v, unit = "") => el("td", { class: "text-end font-monospace" }, v == null ? "—" : short(v) + unit);
   tbody.replaceChildren(...rows.map((m) => {
     const chat = m.kind === "chat";
     return el("tr", {},
       el("td", {}, el("code", {}, m.name)),
       el("td", {}, MODEL_KINDS[m.kind] || m.kind),
       // 輸入欄：對話、embeddings 是每 100 萬 tokens；語音是每 100 萬字元；圖片是每張
-      price(m.kind === "image" ? `${m.image_price_usd} / 張` : m.kind === "speech" ? `${m.input_price_usd} / 百萬字元` : m.input_price_usd),
+      m.kind === "image" ? price(m.image_price_usd, " / 張") : price(m.input_price_usd, m.kind === "speech" ? " / 百萬字元" : ""),
       price(m.cached_input_price_usd),
       price(m.output_price_usd),
       el("td", { class: "text-end" }, chat ? m.max_output_tokens.toLocaleString() : "—"),
@@ -455,12 +460,16 @@ function psWriteUtf8NoBom(pathExpr, contentExpr) {
 }
 
 // OpenCode 不認得自訂模型時會套通用的 low／medium／high；知道模型真正支援哪些就明列出來
-function opencodeModel(model, efforts) {
-  return { name: model, ...(efforts?.length
-    ? { variants: Object.fromEntries(efforts.map((e) => [e, { reasoningEffort: e }])) } : {}) };
+// 能收圖的模型也要標明：沒寫的話 OpenCode 會直接把圖片丟掉，不會提醒
+function opencodeModel(model, efforts, images) {
+  return {
+    name: model,
+    ...(efforts?.length ? { variants: Object.fromEntries(efforts.map((e) => [e, { reasoningEffort: e }])) } : {}),
+    ...(images ? { modalities: { input: ["text", "image"], output: ["text"] } } : {}),
+  };
 }
 
-function opencodeProvider(model, efforts) {
+function opencodeProvider(model, efforts, images) {
   return {
     tokenrelay: {
       npm: "@ai-sdk/openai-compatible",
@@ -470,17 +479,17 @@ function opencodeProvider(model, efforts) {
         apiKey: "{env:RELAY_API_KEY}",
       },
       models: {
-        [model]: opencodeModel(model, efforts),
+        [model]: opencodeModel(model, efforts, images),
       },
     },
   };
 }
 
-function opencodeConfig(model, efforts) {
-  return JSON.stringify({ $schema: "https://opencode.ai/config.json", provider: opencodeProvider(model, efforts) }, null, 2);
+function opencodeConfig(model, efforts, images) {
+  return JSON.stringify({ $schema: "https://opencode.ai/config.json", provider: opencodeProvider(model, efforts, images) }, null, 2);
 }
 
-function opencodeInstallScript(model, efforts) {
+function opencodeInstallScript(model, efforts, images) {
   return [
     "& {",
     "  $ErrorActionPreference = 'Stop'",
@@ -508,7 +517,7 @@ function opencodeInstallScript(model, efforts) {
     "      else { $target | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force }",
     "    }",
     "  }",
-    `  Merge-Setting $cfg.provider (${psQuote(JSON.stringify(opencodeProvider(model, efforts)))} | ConvertFrom-Json)`,
+    `  Merge-Setting $cfg.provider (${psQuote(JSON.stringify(opencodeProvider(model, efforts, images)))} | ConvertFrom-Json)`,
     // 改寫後註解會消失，所以備份檔名帶時間：重跑時不會蓋掉最初那份
     "  if (Test-Path $file) { $bak = \"$file.$(Get-Date -Format yyyyMMdd-HHmmss).bak\"; Copy-Item -LiteralPath $file -Destination $bak -Force; Write-Host \"已備份：$bak\" }",
     `  ${psWriteUtf8NoBom("$file", "($cfg | ConvertTo-Json -Depth 20) + [Environment]::NewLine")}`,
@@ -523,7 +532,7 @@ function opencodeInstallScript(model, efforts) {
 const hermesDefaultEffort = (efforts) => efforts?.length && !efforts.includes("medium")
   ? ["high", "xhigh", "max"].find((e) => efforts.includes(e)) : undefined;
 
-function hermesConfig(model, efforts) {
+function hermesConfig(model, efforts, images) {
   const effort = hermesDefaultEffort(efforts);
   return [
     "providers:",
@@ -531,14 +540,16 @@ function hermesConfig(model, efforts) {
     `    base_url: ${JSON.stringify(location.origin + "/v1")}`,
     '    key_env: "RELAY_API_KEY"',
     '    transport: "chat_completions"',
-    ...(efforts?.length ? ["    models:", `      ${JSON.stringify(model)}:`, `        reasoning_efforts: [${efforts.join(", ")}]`] : []),
+    ...(efforts?.length || images ? ["    models:", `      ${JSON.stringify(model)}:`] : []),
+    ...(efforts?.length ? [`        reasoning_efforts: [${efforts.join(", ")}]`] : []),
+    ...(images ? ["        supports_vision: true"] : []), // 沒寫的話 Hermes 會先多送一次請求把圖片轉成文字
     ...(effort ? ["agent:", "  reasoning_overrides:", `    ${JSON.stringify(model)}: ${effort}`] : []),
   ].join("\n");
 }
 
 const hermesRun = (model) => `hermes -m ${/^[\w.:/+-]+$/.test(model) ? model : psQuote(model)} --provider tokenrelay`;
 
-function hermesInstallScript(model, efforts) {
+function hermesInstallScript(model, efforts, images) {
   // 用 hermes 自己的指令改 config.yaml，只新增供應商，不動已經設好的預設模型
   const set = (key, value) => [
     `  hermes config set ${psQuote(key)} ${psQuote(value)} | Out-Null`,
@@ -569,6 +580,7 @@ function hermesInstallScript(model, efforts) {
     ...set("providers.tokenrelay.key_env", "RELAY_API_KEY"),
     ...set("providers.tokenrelay.transport", "chat_completions"),
     ...(efforts?.length ? set(`providers.tokenrelay.models.${modelKey}.reasoning_efforts`, `[${efforts.join(", ")}]`) : []),
+    ...(images ? set(`providers.tokenrelay.models.${modelKey}.supports_vision`, "true") : []),
     // 全新安裝還沒選過模型時，hermes 會先跳設定精靈；只有這種情況才設成預設
     "  $ErrorActionPreference = 'Continue'; $default = & $read 'model.default'",
     "  if ($null -eq $default) { Write-Warning '讀不到 Hermes 目前的預設模型，這項先不更動。' }",
@@ -687,10 +699,10 @@ function renderSetup(status = "") {
   $("setup-chat").textContent = model ? JSON.stringify({
     model: model.name, messages: [{ role: "user", content: "你好" }], max_tokens: 16,
   }, null, 2) : "";
-  $("setup-opencode-cmd").textContent = model ? opencodeInstallScript(model.name, model.efforts) : "";
-  $("setup-opencode").textContent = model ? opencodeConfig(model.name, model.efforts) : "";
-  $("setup-hermes-cmd").textContent = model ? hermesInstallScript(model.name, model.efforts) : "";
-  $("setup-hermes").textContent = model ? hermesConfig(model.name, model.efforts) : "";
+  $("setup-opencode-cmd").textContent = model ? opencodeInstallScript(model.name, model.efforts, model.accepts_images) : "";
+  $("setup-opencode").textContent = model ? opencodeConfig(model.name, model.efforts, model.accepts_images) : "";
+  $("setup-hermes-cmd").textContent = model ? hermesInstallScript(model.name, model.efforts, model.accepts_images) : "";
+  $("setup-hermes").textContent = model ? hermesConfig(model.name, model.efforts, model.accepts_images) : "";
   $("setup-hermes-run").textContent = model ? hermesRun(model.name) : "";
   $("setup-codex-cmd").textContent = codex ? codexInstallScript(model.name, model.efforts) : "";
   $("setup-codex").textContent = codex ? codexConfig(model.name, model.efforts) : "";
@@ -1191,7 +1203,8 @@ function clearPrivateView() {
   $("order-card").classList.add("d-none");
   $("order-empty").classList.remove("d-none");
   $("order-qr").removeAttribute("src");
-  for (const row of document.querySelectorAll("[data-view] tbody")) row.replaceChildren();
+  // data-fixed 是寫死在頁面上的說明表，不是使用者資料，不用清
+  for (const row of document.querySelectorAll("[data-view] tbody:not([data-fixed])")) row.replaceChildren();
   for (const id of ["nav-email", "nav-balance", "overview-balance", "order-id", "order-address",
     "order-amount", "order-contract", "order-status", "order-countdown", "ref-status", "ref-rate", "ref-cap",
     "ref-earned", "ref-invited", "ref-month", "ref-my-discount", "model-discount"]) {

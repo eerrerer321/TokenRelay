@@ -199,9 +199,40 @@ def reject_unknown_fields(obj: dict, allowed: frozenset, where: str) -> None:
                           "unsupported_parameter")
 
 
-def check_messages(messages: list) -> int:
-    """檢查訊息格式並回傳圖片數量。"""
-    images = 0
+@dataclass(frozen=True)
+class ImageInput:
+    """請求裡的圖片。inline_chars：直接夾帶在請求裡的圖片編碼佔幾個字元。
+
+    圖片按張算 token（模型的 image_tokens），所以這些字元不能再當成文字估一次。
+    """
+
+    count: int = 0
+    inline_chars: int = 0
+
+    def __add__(self, other: "ImageInput") -> "ImageInput":
+        return ImageInput(self.count + other.count, self.inline_chars + other.inline_chars)
+
+
+DATA_IMAGE_RE = re.compile(r"data:image/[a-z0-9.+-]{1,40};base64,", re.IGNORECASE)
+
+
+def image_from_url(url) -> ImageInput:
+    """一張用網址給的圖片。只有 data:image/…;base64, 後面的編碼不算文字；一般網址照字數算。"""
+    match = DATA_IMAGE_RE.match(url) if isinstance(url, str) else None
+    return ImageInput(1, len(url) - match.end() if match else 0)
+
+
+def text_bytes(content: bytes, images: ImageInput, settings: Settings) -> int:
+    """送給上游的內容扣掉夾帶的圖片後有多大（估文字 token 用），並檢查文字部分的大小上限。"""
+    size = len(content) - images.inline_chars
+    if size > settings.max_body_bytes:
+        raise OpenAIError(413, f"請求內容（不含圖片）超過上限 {settings.max_body_bytes} bytes", "request_too_large")
+    return size
+
+
+def check_messages(messages: list) -> ImageInput:
+    """檢查訊息格式並回傳裡面的圖片。"""
+    images = ImageInput()
     for message in messages:
         if not isinstance(message, dict):
             raise OpenAIError(400, "messages 格式錯誤", "invalid_messages")
@@ -220,7 +251,7 @@ def check_messages(messages: list) -> int:
                 if not isinstance(image, dict):
                     raise OpenAIError(400, "image_url 格式錯誤", "invalid_messages")
                 reject_unknown_fields(image, IMAGE_URL_FIELDS, "image_url 裡")
-                images += 1
+                images += image_from_url(image.get("url"))
     return images
 
 
@@ -237,8 +268,8 @@ def check_tools(tools) -> None:
         reject_unknown_fields(tool["function"], FUNCTION_FIELDS, "tools.function 裡")
 
 
-def prepare_upstream_body(body: dict, model: ModelConfig) -> tuple[dict, int, bool, int]:
-    """檢查並改寫請求。回傳（要送給上游的 body、輸出 token 上限、是否串流、圖片數）。"""
+def prepare_upstream_body(body: dict, model: ModelConfig) -> tuple[dict, int, bool, ImageInput]:
+    """檢查並改寫請求。回傳（要送給上游的 body、輸出 token 上限、是否串流、圖片）。"""
     reject_unknown_fields(body, ALLOWED_FIELDS, "")
     body = dict(body)
 
@@ -246,7 +277,7 @@ def prepare_upstream_body(body: dict, model: ModelConfig) -> tuple[dict, int, bo
     if not isinstance(messages, list) or not messages:
         raise OpenAIError(400, "messages 必須是非空陣列", "invalid_messages")
     images = check_messages(messages)
-    if images and model.image_tokens <= 0:
+    if images.count and model.image_tokens <= 0:
         raise OpenAIError(400, "這個模型沒有開放圖片輸入", "images_not_supported")
     if body.get("tools") and not model.tools:
         raise OpenAIError(400, "這個模型是純聊天，不支援工具呼叫（tools），請改用其他模型", "tools_not_supported")
@@ -1059,17 +1090,18 @@ class RelayJob:
 @router.post("/chat/completions")
 async def chat_completions(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     state = request.app.state
-    raw = await read_body_limited(request, state.settings.max_body_bytes)
+    raw = await read_body_limited(request, state.settings.max_image_body_bytes)
     body = parse_json_object(raw)
     model, upstream = load_route(state.settings, body.get("model"))
     upstream_body, output_cap, stream, images = prepare_upstream_body(body, model)
     content = encode_upstream_body(upstream_body)
     has_tools = bool(upstream_body.get("tools"))
-    # 用「實際要送給上游的內容」估算，上游計算 token 的對象就是它
-    hold = estimate_hold(len(content), images, model.image_tokens, output_cap,
+    # 用「實際要送給上游的內容」估算，上游計算 token 的對象就是它（夾帶的圖片另外按張算）
+    size = text_bytes(content, images, state.settings)
+    hold = estimate_hold(size, images.count, model.image_tokens, output_cap,
                          model.input_price_micro, model.output_price_micro, has_tools=has_tools)
     budget_reserve = estimate_daily_budget_reserve(
-        state.settings, model, hold, body_bytes=len(content), images=images,
+        state.settings, model, hold, body_bytes=size, images=images.count,
         output_cap=output_cap, has_tools=has_tools,
     )
     job = await start_job(state, auth, model, upstream, content, hold, stream, budget_reserve=budget_reserve)

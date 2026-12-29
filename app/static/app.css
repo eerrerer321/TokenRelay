@@ -342,9 +342,9 @@ main > section > .head-row { margin-bottom: 0.75rem; }
   .field { background-position: right -190px center; }
 }
 
-.rules { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 28px 48px; margin: 0; }
-.rules dt { margin-bottom: 4px; font-weight: 600; }
-.rules dd { margin: 0; color: var(--muted); font-size: 0.95rem; }
+.rule-table td:first-child { width: 12em; font-weight: 600; }
+.rule-table td:last-child { white-space: normal; }
+@media (max-width: 575.98px) { .rule-table td:first-child { width: 7.5em; white-space: normal; } }
 
 /* ---------------------------------------------------------------- 程式碼 */
 code { font-size: 0.9em; overflow-wrap: anywhere; }

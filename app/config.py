@@ -221,6 +221,8 @@ class Settings(BaseModel):
     public_url: str = ""  # 網站對外的網址，例如 https://relay.example.com（後台產生重設密碼連結用）
     session_ttl_hours: int = 24 * 7
     max_body_bytes: int = 1_000_000  # 單一請求內容上限，也間接限制了預扣金額
+    # 對話請求可以夾帶圖片，整包放寬到這個大小；圖片以外的內容仍受 max_body_bytes 限制
+    max_image_body_bytes: int = 20_000_000
     max_concurrent_per_user: int = 4
     max_keys_per_user: int = 20
     upstream_timeout_seconds: float = 300
@@ -405,6 +407,7 @@ _SECTION_FIELDS = {
         "public_url": "public_url",
         "session_ttl_hours": "session_ttl_hours",
         "max_body_bytes": "max_body_bytes",
+        "max_image_body_bytes": "max_image_body_bytes",
         "max_concurrent_per_user": "max_concurrent_per_user",
         "max_keys_per_user": "max_keys_per_user",
         "upstream_timeout_seconds": "upstream_timeout_seconds",

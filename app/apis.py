@@ -11,17 +11,20 @@ from fastapi import APIRouter, Depends, Request
 from app.billing import calc_cost, estimate_hold
 from app.relay import (
     ApiFormat,
+    ImageInput,
     KeyAuth,
     OpenAIError,
     Usage,
     api_key_auth,
     encode_upstream_body,
     estimate_daily_budget_reserve,
+    image_from_url,
     load_route,
     parse_json_object,
     read_body_limited,
     reject_unknown_fields,
     start_job,
+    text_bytes,
 )
 
 router = APIRouter(prefix="/v1", tags=["轉發（其他 API）"])
@@ -51,8 +54,11 @@ class NoStream:
         pass
 
 
-async def read_request(request: Request) -> dict:
-    return parse_json_object(await read_body_limited(request, request.app.state.settings.max_body_bytes))
+async def read_request(request: Request, *, with_images: bool = False) -> dict:
+    """with_images：可以夾帶圖片的端點用較大的上限，文字部分之後再由 text_bytes 檢查。"""
+    settings = request.app.state.settings
+    limit = settings.max_image_body_bytes if with_images else settings.max_body_bytes
+    return parse_json_object(await read_body_limited(request, limit))
 
 
 def output_cap(requested, field: str, model_cap: int) -> int:
@@ -154,13 +160,13 @@ RESPONSE_INCLUDE = frozenset({"reasoning.encrypted_content"})  # 不保存對話
 RESPONSES_STRIPPED = frozenset({"prompt_cache_retention", "client_metadata"})
 
 
-def check_response_input(items) -> int:
-    """檢查 input 並回傳圖片數。"""
+def check_response_input(items) -> ImageInput:
+    """檢查 input 並回傳裡面的圖片。"""
     if isinstance(items, str):
-        return 0
+        return ImageInput()
     if not isinstance(items, list) or not items:
         raise OpenAIError(400, "input 必須是字串或非空陣列", "invalid_parameter")
-    images = 0
+    images = ImageInput()
     for item in items:
         if not isinstance(item, dict):
             raise OpenAIError(400, "input 格式錯誤", "invalid_parameter")
@@ -181,7 +187,7 @@ def check_response_input(items) -> int:
             if part_type == "input_image":
                 if not isinstance(part.get("image_url"), str):
                     raise OpenAIError(400, "input_image 只支援 image_url", "unsupported_content")
-                images += 1
+                images += image_from_url(part["image_url"])
     return images
 
 
@@ -246,7 +252,7 @@ RESPONSES_API = ApiFormat("/responses", lambda data: responses_usage_from(data.g
 @router.post("/responses")
 async def responses(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     state = request.app.state
-    body = await read_request(request)
+    body = await read_request(request, with_images=True)
     model, upstream = load_route(state.settings, body.get("model"), "chat")
     if not upstream.responses:
         raise OpenAIError(400, f"模型 {model.name} 的上游不支援 /v1/responses，請改用 /v1/chat/completions",
@@ -258,7 +264,7 @@ async def responses(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     if body.get("previous_response_id") is not None:  # 白名單已擋；寫明原因
         raise OpenAIError(400, "不支援 previous_response_id", "unsupported_parameter")
     images = check_response_input(body.get("input"))
-    if images and model.image_tokens <= 0:
+    if images.count and model.image_tokens <= 0:
         raise OpenAIError(400, "這個模型沒有開放圖片輸入", "images_not_supported")
     if body.get("tools") and not model.tools:
         raise OpenAIError(400, "這個模型是純聊天，不支援工具呼叫（tools），請改用其他模型", "tools_not_supported")
@@ -277,10 +283,11 @@ async def responses(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     upstream_body = {**body, "model": model.upstream_model, "max_output_tokens": cap, "store": False}
     content = encode_upstream_body(upstream_body)
     has_tools = bool(upstream_body.get("tools"))
-    hold = estimate_hold(len(content), images, model.image_tokens, cap, model.input_price_micro,
+    size = text_bytes(content, images, state.settings)
+    hold = estimate_hold(size, images.count, model.image_tokens, cap, model.input_price_micro,
                          model.output_price_micro, has_tools=has_tools)
     budget_reserve = estimate_daily_budget_reserve(
-        state.settings, model, hold, body_bytes=len(content), images=images,
+        state.settings, model, hold, body_bytes=size, images=images.count,
         output_cap=cap, has_tools=has_tools,
     )
     job = await start_job(state, auth, model, upstream, content, hold, stream, RESPONSES_API,
@@ -320,13 +327,21 @@ def _strip_cache_control(block: dict) -> dict:
 TOOL_RESULT_BLOCK_TYPES = frozenset({"text", "image"})  # tool_result 裡只能再放文字和圖片（不能再巢狀）
 
 
-def check_anthropic_blocks(blocks, where: str, kinds: frozenset | None = None) -> tuple[list | str, int]:
-    """檢查內容區塊（可能是字串），回傳（拿掉 cache_control 後的內容, 圖片數）。kinds：只接受這些類型。"""
+def image_from_source(source: dict) -> ImageInput:
+    """Anthropic 格式的一張圖片：夾帶的內容在 data，或跟其他格式一樣給網址。"""
+    media_type, data = source.get("media_type"), source.get("data")
+    if source["type"] == "base64" and isinstance(media_type, str) and media_type.startswith("image/"):
+        return ImageInput(1, len(data) if isinstance(data, str) else 0)
+    return image_from_url(source.get("url"))
+
+
+def check_anthropic_blocks(blocks, where: str, kinds: frozenset | None = None) -> tuple[list | str, ImageInput]:
+    """檢查內容區塊（可能是字串），回傳（拿掉 cache_control 後的內容, 裡面的圖片）。kinds：只接受這些類型。"""
     if isinstance(blocks, str):
-        return blocks, 0
+        return blocks, ImageInput()
     if not isinstance(blocks, list):
         raise OpenAIError(400, f"{where} 格式錯誤", "invalid_messages")
-    cleaned, images = [], 0
+    cleaned, images = [], ImageInput()
     for block in blocks:
         kind = block.get("type") if isinstance(block, dict) else None
         allowed = ANTHROPIC_BLOCK_FIELDS.get(kind) if isinstance(kind, str) else None
@@ -343,7 +358,7 @@ def check_anthropic_blocks(blocks, where: str, kinds: frozenset | None = None) -
             if source_fields is None:  # file（上游帳號裡的檔案）不開放
                 raise OpenAIError(400, "image 只支援 base64 或 url", "unsupported_content")
             reject_unknown_fields(source, source_fields, "image.source 裡")
-            images += 1
+            images += image_from_source(source)
         if kind == "tool_result" and "content" in block:
             block["content"], nested = check_anthropic_blocks(block["content"], "tool_result",
                                                               TOOL_RESULT_BLOCK_TYPES)
@@ -417,7 +432,7 @@ MESSAGES_API = ApiFormat("/v1/messages", lambda data: anthropic_usage_from(data.
 @router.post("/messages")
 async def messages(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     state = request.app.state
-    body = await read_request(request)
+    body = await read_request(request, with_images=True)
     model, upstream = load_route(state.settings, body.get("model"), "chat")
     if not upstream.anthropic_base_url:
         raise OpenAIError(400, f"模型 {model.name} 的上游沒有 Anthropic 格式的入口（anthropic_base_url）",
@@ -431,7 +446,7 @@ async def messages(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     items = body.get("messages")
     if not isinstance(items, list) or not items:
         raise OpenAIError(400, "messages 必須是非空陣列", "invalid_messages")
-    images, cleaned = 0, []
+    images, cleaned = ImageInput(), []
     for message in items:
         if not isinstance(message, dict):
             raise OpenAIError(400, "messages 格式錯誤", "invalid_messages")
@@ -443,7 +458,7 @@ async def messages(request: Request, auth: KeyAuth = Depends(api_key_auth)):
     if "system" in body:
         body["system"], count = check_anthropic_blocks(body["system"], "system")
         images += count
-    if images and model.image_tokens <= 0:
+    if images.count and model.image_tokens <= 0:
         raise OpenAIError(400, "這個模型沒有開放圖片輸入", "images_not_supported")
     if body.get("tools") and not model.tools:
         raise OpenAIError(400, "這個模型是純聊天，不支援工具呼叫（tools），請改用其他模型", "tools_not_supported")
@@ -461,10 +476,11 @@ async def messages(request: Request, auth: KeyAuth = Depends(api_key_auth)):
 
     content = encode_upstream_body({**body, "model": model.upstream_model, "max_tokens": cap})
     has_tools = bool(body.get("tools"))
-    hold = estimate_hold(len(content), images, model.image_tokens, cap, model.input_price_micro,
+    size = text_bytes(content, images, state.settings)
+    hold = estimate_hold(size, images.count, model.image_tokens, cap, model.input_price_micro,
                          model.output_price_micro, has_tools=has_tools)
     budget_reserve = estimate_daily_budget_reserve(
-        state.settings, model, hold, body_bytes=len(content), images=images,
+        state.settings, model, hold, body_bytes=size, images=images.count,
         output_cap=cap, has_tools=has_tools,
     )
     job = await start_job(state, auth, model, upstream, content, hold, stream, MESSAGES_API,

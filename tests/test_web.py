@@ -278,3 +278,13 @@ def test_app_js_auth_401_and_stale_token_handling():
     assert "getToken() === sentToken" in js
     for auth_path in ("/api/login", "/api/register", "/api/password-forgot", "/api/password-reset"):
         assert re.search(rf'api\(\s*"{re.escape(auth_path)}"[^;]*\bauth:\s*false\b', js, re.S), auth_path
+
+
+def test_tables_with_fixed_content_survive_logout():
+    """登出會清空所有表格（不留前一個人的資料）；寫死的說明表要標 data-fixed，否則登入後是空的。"""
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    bodies = re.findall(r"<tbody([^>]*)>(.*?)</tbody>", html, re.S)
+    assert bodies
+    for attributes, content in bodies:
+        assert ("data-fixed" in attributes) == bool(content.strip()), attributes
+    assert "tbody:not([data-fixed])" in (STATIC_DIR / "app.js").read_text(encoding="utf-8")

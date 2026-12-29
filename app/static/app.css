@@ -555,6 +555,5 @@ main > .auth { max-width: none; padding: 0; }
 @media (max-width: 575.98px) { .admin .card-body > .fs-4 { font-size: 1.4rem !important; } }
 
 @media (prefers-reduced-motion: reduce) {
-  .relay-art .pulse { animation: none; display: none; }
   .site-nav .nav-link { transition: none; }
 }

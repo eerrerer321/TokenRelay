@@ -14,7 +14,7 @@
 <p id="load-status" class="container py-3" role="status">網頁載入中。若長時間沒有顯示，請確認網路及 JavaScript 已啟用，再重新整理。</p>
 
 <nav class="navbar navbar-expand-lg site-nav d-none" id="navbar" aria-label="主選單">
-    <a class="navbar-brand" href="#overview"><img src="/logo.svg" alt="" width="32" height="32">AI 模型轉發站</a>
+    <a class="navbar-brand" href="#overview"><img src="/logo.svg" alt="" width="32" height="32"><span class="brand-name">Token Relay<small>AI 模型轉發站</small></span></a>
     <div class="nav-meta">
       <span id="nav-email"></span>
       <span class="nav-money"><span class="nav-money-label">餘額</span><span class="badge text-bg-success fs-6" id="nav-balance"></span></span>
@@ -48,35 +48,36 @@
   <!-- ============================================================ 登入／註冊 -->
   <section data-view="auth" class="auth d-none">
       <div class="auth-field">
-        <div class="auth-brand"><img src="/logo.svg" alt="" width="36" height="36">AI 模型轉發站</div>
-        <h1>一把 key，<br>接通各家模型。</h1>
-        <p>從你的工具轉送到各家上游模型，按實際 token 用量，從 USDT／USDC 儲值餘額扣款。</p>
+        <div class="auth-brand"><img src="/logo.svg" alt="" width="40" height="40"><span class="brand-name">Token Relay<small>AI 模型轉發站</small></span></div>
+        <!-- 折數是人工比對官方定價寫死的：改售價或官方調價時，這裡和「模型與價格」的說明要一起改 -->
+        <h1>DeepSeek V4.1 Flash<br>官方價 4 折起</h1>
+        <p>尖峰 4 折，離峰 8 折。更多模型陸續加入。</p>
         <svg class="relay-art" viewBox="0 0 760 560" role="img"
-             aria-label="Hermes Agent、Codex、Claude Code 用同一把 sk- key，送到對話、程式、圖片與語音模型">
-            <path class="cable" d="M-400 110H70C190 110 200 280 300 280"/>
-            <path class="cable" d="M-400 280H70C190 280 200 280 300 280"/>
-            <path class="cable" d="M-400 450H70C190 450 200 280 300 280"/>
-            <path class="strand" stroke="#ffd83d" d="M400 258.0C560 258.0 540 58 700 58H1400"/>
-            <path class="strand" stroke="#ffffff" d="M400 260.2C560 260.2 540 72 700 72H1400"/>
-            <path class="strand" stroke="#ffd83d" d="M400 262.4C560 262.4 540 86 700 86H1400"/>
-            <path class="strand" stroke="#ff6a48" d="M400 264.6C560 264.6 540 100 700 100H1400"/>
-            <path class="strand" stroke="#ffd83d" d="M400 266.8C560 266.8 540 114 700 114H1400"/>
-            <path class="strand" stroke="#ffb0dc" d="M400 269.0C560 269.0 540 128 700 128H1400"/>
-            <path class="strand" stroke="#ffd83d" d="M400 271.2C560 271.2 540 142 700 142H1400"/>
-            <path class="strand" stroke="#4fe3b0" d="M400 273.4C560 273.4 540 238 700 238H1400"/>
-            <path class="strand" stroke="#8fd3ff" d="M400 275.6C560 275.6 540 252 700 252H1400"/>
-            <path class="strand" stroke="#4fe3b0" d="M400 277.8C560 277.8 540 266 700 266H1400"/>
-            <path class="strand" stroke="#ffffff" d="M400 280.0C560 280.0 540 280 700 280H1400"/>
-            <path class="strand" stroke="#4fe3b0" d="M400 282.2C560 282.2 540 294 700 294H1400"/>
-            <path class="strand" stroke="#ffd83d" d="M400 284.4C560 284.4 540 308 700 308H1400"/>
-            <path class="strand" stroke="#4fe3b0" d="M400 286.6C560 286.6 540 322 700 322H1400"/>
-            <path class="strand" stroke="#ff6a48" d="M400 288.8C560 288.8 540 418 700 418H1400"/>
-            <path class="strand" stroke="#ffb0dc" d="M400 291.0C560 291.0 540 432 700 432H1400"/>
-            <path class="strand" stroke="#ff6a48" d="M400 293.2C560 293.2 540 446 700 446H1400"/>
-            <path class="strand" stroke="#ffffff" d="M400 295.4C560 295.4 540 460 700 460H1400"/>
-            <path class="strand" stroke="#ff6a48" d="M400 297.6C560 297.6 540 474 700 474H1400"/>
-            <path class="strand" stroke="#8fd3ff" d="M400 299.8C560 299.8 540 488 700 488H1400"/>
-            <path class="strand" stroke="#ff6a48" d="M400 302.0C560 302.0 540 502 700 502H1400"/>
+             aria-label="Hermes Agent、Codex、Claude Code 用同一把 sk- key，拿來對話、寫程式、呼叫工具">
+            <path class="cable" d="M-1200 110H70C190 110 200 280 300 280"/>
+            <path class="cable" d="M-1200 280H70C190 280 200 280 300 280"/>
+            <path class="cable" d="M-1200 450H70C190 450 200 280 300 280"/>
+            <path class="strand" stroke="#ffd83d" d="M400 258.0C560 258.0 540 58 700 58H2200"/>
+            <path class="strand" stroke="#ffffff" d="M400 260.2C560 260.2 540 72 700 72H2200"/>
+            <path class="strand" stroke="#ffd83d" d="M400 262.4C560 262.4 540 86 700 86H2200"/>
+            <path class="strand" stroke="#ff6a48" d="M400 264.6C560 264.6 540 100 700 100H2200"/>
+            <path class="strand" stroke="#ffd83d" d="M400 266.8C560 266.8 540 114 700 114H2200"/>
+            <path class="strand" stroke="#ffb0dc" d="M400 269.0C560 269.0 540 128 700 128H2200"/>
+            <path class="strand" stroke="#ffd83d" d="M400 271.2C560 271.2 540 142 700 142H2200"/>
+            <path class="strand" stroke="#4fe3b0" d="M400 273.4C560 273.4 540 238 700 238H2200"/>
+            <path class="strand" stroke="#8fd3ff" d="M400 275.6C560 275.6 540 252 700 252H2200"/>
+            <path class="strand" stroke="#4fe3b0" d="M400 277.8C560 277.8 540 266 700 266H2200"/>
+            <path class="strand" stroke="#ffffff" d="M400 280.0C560 280.0 540 280 700 280H2200"/>
+            <path class="strand" stroke="#4fe3b0" d="M400 282.2C560 282.2 540 294 700 294H2200"/>
+            <path class="strand" stroke="#ffd83d" d="M400 284.4C560 284.4 540 308 700 308H2200"/>
+            <path class="strand" stroke="#4fe3b0" d="M400 286.6C560 286.6 540 322 700 322H2200"/>
+            <path class="strand" stroke="#ff6a48" d="M400 288.8C560 288.8 540 418 700 418H2200"/>
+            <path class="strand" stroke="#ffb0dc" d="M400 291.0C560 291.0 540 432 700 432H2200"/>
+            <path class="strand" stroke="#ff6a48" d="M400 293.2C560 293.2 540 446 700 446H2200"/>
+            <path class="strand" stroke="#ffffff" d="M400 295.4C560 295.4 540 460 700 460H2200"/>
+            <path class="strand" stroke="#ff6a48" d="M400 297.6C560 297.6 540 474 700 474H2200"/>
+            <path class="strand" stroke="#8fd3ff" d="M400 299.8C560 299.8 540 488 700 488H2200"/>
+            <path class="strand" stroke="#ff6a48" d="M400 302.0C560 302.0 540 502 700 502H2200"/>
             <path class="pulse p0" pathLength="100" d="M-400 110H70C190 110 200 280 300 280H400C560 264.6 540 100 700 100H1400"/>
             <path class="pulse p1" pathLength="100" d="M-400 280H70C190 280 200 280 300 280H400C560 280.0 540 280 700 280H1400"/>
             <path class="pulse p2" pathLength="100" d="M-400 450H70C190 450 200 280 300 280H400C560 295.4 540 460 700 460H1400"/>
@@ -85,9 +86,9 @@
             <text x="0" y="88">Hermes Agent</text>
             <text x="0" y="258">Codex</text>
             <text x="0" y="484">Claude Code</text>
-            <text x="750" y="36" text-anchor="end">對話模型</text>
-            <text x="750" y="216" text-anchor="end">程式模型</text>
-            <text x="750" y="396" text-anchor="end">圖片・語音</text>
+            <text x="750" y="36" text-anchor="end">對話</text>
+            <text x="750" y="216" text-anchor="end">寫程式</text>
+            <text x="750" y="396" text-anchor="end">呼叫工具</text>
         </svg>
       </div>
       <div class="auth-side"><div class="auth-box">
@@ -591,6 +592,8 @@
     </div>
     <h2>計費方式</h2>
     <dl class="rules">
+      <div><dt>跟 DeepSeek 官方價比</dt>
+        <dd>V4.1 Flash（1214 版）尖峰 4 折、離峰 8 折。尖峰是台灣時間平日 9–12 點、14–18 點，中國國定假日算離峰。依 2026-12-29 官方定價計算。</dd></div>
       <div><dt>先預扣，再退差額</dt>
         <dd>每次請求會先預扣費用，按實際用量退回差額，最多收取該筆預扣。用量不明或上游逾時會保留預扣，待站長對帳後確認或退款。</dd></div>
       <div><dt>快取命中的輸入</dt>

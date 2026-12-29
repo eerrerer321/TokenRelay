@@ -118,9 +118,11 @@
     <!-- ============================================================ 模型與價格 -->
     <section class="tab-pane fade" id="tab-models" role="tabpanel">
       <div class="d-flex flex-wrap gap-2 justify-content-between align-items-center mb-2">
-        <div class="small text-body-secondary">價格單位：美元 / 100 萬 tokens（文字轉語音是 / 100 萬字元，產生圖片是 / 張）。儲存後直接寫回 config.ini（其他內容與註解不動），不用重啟。</div>
-        <button class="btn btn-primary btn-sm" id="model-add" type="button">新增模型</button>
+        <div class="small text-body-secondary">價格單位：美元 / 100 萬 tokens（文字轉語音是 / 100 萬字元，產生圖片是 / 張）。儲存後直接寫回 config.ini（其他內容與註解不動），不用重啟。<br>
+          OpenCode Go 訂閱的模型會自動列出，打開開關就以表上的售價開放。「保本」＝額度全用在這個模型時，至少要賣進價的幾倍。</div>
+        <button class="btn btn-outline-primary btn-sm" id="model-add" type="button">手動新增</button>
       </div>
+      <div id="go-errors" class="alert alert-warning d-none"></div>
       <div id="models-readonly" class="alert alert-warning d-none">伺服器不是從 config.ini 啟動的，只能看、不能改。</div>
       <div class="table-responsive">
         <table class="table table-sm align-middle">

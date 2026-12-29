@@ -26,6 +26,7 @@ from app.billing import format_usd, usd_to_micro
 from app.chain import RpcError
 from app.config import _MODEL_KEYS, ConfigError, Settings
 from app.db import taiwan_day_start, taiwan_month_start, utcnow
+from app.go_catalog import catalog_item, is_go
 from app.models import Referral, ReferralCommission, UsageLog, User, UserTotp
 from app.reconciliation import (
     DEFAULT_LONG_PENDING_MINUTES,
@@ -236,13 +237,8 @@ def _per_million(per_token) -> str | None:
     return f"{value.quantize(Decimal('0.000001'), rounding=ROUND_CEILING):f}"
 
 
-@router.get("/api/upstreams/{name}/models")
-async def upstream_models(name: str, request: Request):
-    """問上游有哪些模型可以用。OpenRouter 會附上價格，可以直接當進價。"""
-    state = request.app.state
-    upstream = state.settings.upstreams.get(name)
-    if upstream is None:
-        raise HTTPException(404, "找不到這個上游")
+async def _fetch_models(state, upstream) -> list[dict]:
+    """上游 /models 的原始清單，只留有模型 ID 的項目。"""
     headers = dict(upstream.headers)  # 例如上游要求的 User-Agent
     if upstream.keys[0]:
         headers["Authorization"] = f"Bearer {upstream.keys[0]}"
@@ -261,10 +257,40 @@ async def upstream_models(name: str, request: Request):
     items = data.get("data") if isinstance(data, dict) else None
     if not isinstance(items, list):
         raise HTTPException(502, "上游回應格式錯誤，也不是模型清單")
-    result = []
-    for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+    return [item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)]
+
+
+@router.get("/api/go-models")
+async def go_models(request: Request):
+    """OpenCode Go 訂閱能用的所有模型，附建議售價；網頁用它列出還沒開放的模型，讓站長直接打開。"""
+    state = request.app.state
+    models, errors = [], []
+    for name, upstream in sorted(state.settings.upstreams.items()):
+        if not is_go(upstream):
             continue
+        try:
+            items = await _fetch_models(state, upstream)
+        except HTTPException as exc:
+            errors.append(f"{name}：{exc.detail}")
+            continue
+        for item in items:
+            try:
+                models.append(catalog_item(item, name, state.settings))
+            except (TypeError, AttributeError, ValueError):  # 上游改了格式：略過這一個，其他照常列出
+                errors.append(f"{name}：看不懂 {item['id'][:100]} 的資料")
+    return {"models": sorted(models, key=lambda m: (m["values"] is None, m["kind"] != "chat", m["id"])),
+            "errors": errors}
+
+
+@router.get("/api/upstreams/{name}/models")
+async def upstream_models(name: str, request: Request):
+    """問上游有哪些模型可以用。OpenRouter 會附上價格，可以直接當進價。"""
+    state = request.app.state
+    upstream = state.settings.upstreams.get(name)
+    if upstream is None:
+        raise HTTPException(404, "找不到這個上游")
+    result = []
+    for item in await _fetch_models(state, upstream):
         pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
         result.append({"id": item["id"][:200],
                        "cost_input_price": _per_million(pricing["prompt"]) if "prompt" in pricing else None,

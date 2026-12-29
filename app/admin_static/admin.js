@@ -110,6 +110,7 @@ $("overview-refresh").addEventListener("click", () => guarded(loadOverview));
 // ---------------------------------------------------------------- 模型
 
 let modelData = { models: [], upstreams: [], editable: false };
+let goCatalog = []; // OpenCode Go 訂閱能用的所有模型（含已經開放的）
 let editing = null; // 正在編輯的模型（null = 新增）
 
 function ratio(sale, cost) {
@@ -119,14 +120,84 @@ function ratio(sale, cost) {
   return "×" + (s / c).toFixed(2);
 }
 
+// 開分頁時：先顯示設定檔裡的模型，再補上訂閱清單（上游回得慢也不會卡住整頁）
+async function openModels() {
+  await loadModels();
+  const catalog = await api("/admin/api/go-models");
+  goCatalog = catalog.models;
+  $("go-errors").textContent = `訂閱清單有缺：${catalog.errors.join("；")}`;
+  $("go-errors").classList.toggle("d-none", !catalog.errors.length);
+  renderModels();
+}
+
 async function loadModels() {
   modelData = await api("/admin/api/models");
+  renderModels();
+}
+
+const sameRoute = (m, item) => m.upstream === item.upstream && m.upstream_model === item.id;
+
+// 售價 ÷ 進價；賣得比保本還低就標紅
+function ratioCell(m, item) {
+  const ratios = [ratio(m.input_price, m.cost_input_price), ratio(m.output_price, m.cost_output_price)].filter(Boolean);
+  const floor = item && item.break_even;
+  const loss = floor && ratios.some((r) => Number(r.slice(1)) < Number(floor));
+  return el("td", { class: "text-end small" }, ratios.join(" / ") || "—",
+    floor ? el("div", { class: loss ? "text-danger" : "text-body-secondary" }, `保本 ×${floor}`) : "");
+}
+
+function longContextNote(item) {
+  const long = item && item.long_context;
+  if (!long) return "";
+  const prices = [long.input_price, long.output_price].filter(Boolean).join(" / ");
+  return el("div", { class: "text-body-secondary" }, `進價以超過 ${long.tokens / 1000}K tokens 計，以內是 ${prices}`);
+}
+
+// 訂閱裡有、設定檔還沒有的模型：打開開關就用建議值新增
+function catalogRow(item) {
+  const v = item.values || {};
+  const taken = modelData.models.some((m) => m.name === item.id);
+  const reason = item.reason || (taken ? "已有同名的模型" : "");
+  const locked = reason || !modelData.editable;
+  const price = (value) => el("td", { class: "text-end font-monospace" }, trimPrice(value) || "—");
+  return el("tr", { class: "text-body-secondary" },
+    el("td", {}, el("div", { class: "form-check form-switch m-0" }, el("input", {
+      class: "form-check-input", type: "checkbox", role: "switch", "aria-label": "開放 " + item.id,
+      ...(locked ? { disabled: "" } : {}), onchange: () => enableFromCatalog(item),
+    }))),
+    el("td", {}, el("code", {}, item.id),
+      item.kind === "embedding" ? el("span", { class: "badge text-bg-info ms-1" }, KIND_LABELS.embedding) : ""),
+    el("td", { class: "small" }, reason || `${item.upstream} / ${item.id}`, longContextNote(item)),
+    price(v.input_price), price(v.output_price && (v.cached_input_price ?? v.input_price)), price(v.output_price),
+    price(v.cost_input_price), price(v.cost_cached_input_price), price(v.cost_output_price),
+    ratioCell(v, item),
+    el("td", { class: "text-end" }, reason ? "" : el("button", {
+      class: "btn btn-sm btn-outline-primary", type: "button", ...(locked ? { disabled: "" } : {}),
+      onclick: () => openModelForm(null, item),
+    }, "編輯")),
+  );
+}
+
+function enableFromCatalog(item) {
+  guarded(async () => {
+    try {
+      await api(`/admin/api/models/${encodeURIComponent(item.id)}`, { method: "POST", body: { values: item.values } });
+      showAlert(`${item.id} 已開放`, "success");
+    } finally {
+      await loadModels();
+    }
+  });
+}
+
+function renderModels() {
   $("models-readonly").classList.toggle("d-none", modelData.editable);
   $("model-add").disabled = !modelData.editable;
   const tbody = $("model-list");
-  if (!modelData.models.length) return emptyRow(tbody, 11, "還沒有任何模型，按「新增模型」");
+  const available = goCatalog.filter((item) => !modelData.models.some((m) => sameRoute(m, item)));
+  if (!modelData.models.length && !available.length) return emptyRow(tbody, 11, "還沒有任何模型，按「手動新增」");
   const price = (v) => el("td", { class: "text-end font-monospace" }, trimPrice(v) || "—");
-  tbody.replaceChildren(...modelData.models.map((m) => el("tr", { class: m.enabled ? "" : "text-body-secondary" },
+  const configured = modelData.models.map((m) => [m, goCatalog.find((item) => sameRoute(m, item))]);
+  tbody.replaceChildren(...configured.map(([m, item]) => el("tr", { class: m.enabled ? "" : "text-body-secondary" },
     el("td", {}, el("div", { class: "form-check form-switch m-0" }, el("input", {
       class: "form-check-input", type: "checkbox", role: "switch", "aria-label": "開放 " + m.name,
       ...(m.enabled ? { checked: "" } : {}), ...(modelData.editable ? {} : { disabled: "" }),
@@ -135,18 +206,18 @@ async function loadModels() {
     el("td", {}, el("code", {}, m.name),
       m.kind === "chat" ? "" : el("span", { class: "badge text-bg-info ms-1" }, KIND_LABELS[m.kind] || m.kind)),
     el("td", { class: "small" }, `${m.upstream} / ${m.upstream_model}`,
-      m.free_upstream ? el("div", {}, `免費優先：${m.free_upstream} / ${m.free_upstream_model}`) : ""),
+      m.free_upstream ? el("div", {}, `免費優先：${m.free_upstream} / ${m.free_upstream_model}`) : "",
+      longContextNote(item)),
     m.kind === "image" ? price(m.image_price && `${trimPrice(m.image_price)} / 張`) : price(m.input_price),
     price(m.kind === "chat" ? m.cached_input_price ?? m.input_price : null), price(m.output_price),
     m.kind === "image" ? price(m.cost_image_price && `${trimPrice(m.cost_image_price)} / 張`) : price(m.cost_input_price),
     price(m.cost_cached_input_price), price(m.cost_output_price),
-    el("td", { class: "text-end small" }, [ratio(m.input_price, m.cost_input_price),
-      ratio(m.output_price, m.cost_output_price)].filter(Boolean).join(" / ") || "—"),
+    ratioCell(m, item),
     el("td", { class: "text-end" }, el("button", {
       class: "btn btn-sm btn-outline-primary", type: "button", ...(modelData.editable ? {} : { disabled: "" }),
       onclick: () => openModelForm(m),
     }, "編輯")),
-  )));
+  )), ...available.map(catalogRow));
 }
 
 function toggleModel(model, input) {
@@ -228,8 +299,11 @@ for (const id of ["f-cost-in", "f-cost-cached", "f-cost-out", "f-cost-image"]) {
   });
 }
 
-function openModelForm(model) {
+// item：訂閱清單裡還沒開放的模型，先填好建議值讓站長改
+function openModelForm(model, item = null) {
   editing = model;
+  // 寫明上游模型名稱：站長可能會改本站的名稱
+  const preset = { ...DEFAULTS, ...item?.values, ...(item ? { upstream_model: item.id } : {}) };
   const form = $("model-form");
   form.reset();
   resetUpstreamCatalog();
@@ -239,10 +313,10 @@ function openModelForm(model) {
     ...modelData.upstreams.map((u) => el("option", { value: u }, u)));
   $("model-modal-title").textContent = model ? `編輯模型：${model.name}` : "新增模型";
   form.name.readOnly = Boolean(model);
-  form.name.value = model ? model.name : "";
+  form.name.value = model ? model.name : item?.id ?? "";
   form.enabled.checked = model ? model.enabled : true;
   for (const field of FIELDS) {
-    const value = model ? model[field] : DEFAULTS[field];
+    const value = model ? model[field] : preset[field];
     form[field].value = PRICE_FIELDS.has(field) ? trimPrice(value) : (value ?? "");
   }
   if (model && model.upstream_model === model.name) form.upstream_model.value = "";
@@ -929,7 +1003,7 @@ $("recon-next").addEventListener("click", () => {
 
 // ---------------------------------------------------------------- 分頁
 
-const LOADERS = { "#tab-overview": loadOverview, "#tab-revenue": loadRevenue, "#tab-models": loadModels,
+const LOADERS = { "#tab-overview": loadOverview, "#tab-revenue": loadRevenue, "#tab-models": openModels,
                   "#tab-referral": () => Promise.all([loadReferral(), loadInviters()]),
                   "#tab-users": loadUsers, "#tab-reconciliation": loadReconciliation };
 for (const button of document.querySelectorAll('[data-bs-toggle="tab"]')) {

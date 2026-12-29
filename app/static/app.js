@@ -364,7 +364,8 @@ async function refreshMe() {
   $("nav-email").textContent = me.email;
   $("nav-balance").textContent = "$" + me.balance_usd;
   $("nav-balance").className = "badge fs-6 " + (me.balance_micro > 0 ? "text-bg-success" : "text-bg-danger");
-  $("overview-balance").textContent = me.balance_usd;
+  const [whole, cents] = me.balance_usd.split(".");  // 小數字級較小，整數一眼看得到
+  $("overview-balance").replaceChildren(whole, cents ? el("span", { class: "cents" }, "." + cents) : "");
   return me;
 }
 
@@ -390,7 +391,7 @@ const MODEL_KINDS = { chat: "對話", embedding: "embeddings", image: "產生圖
 
 async function loadModels() {
   const [rows, referral] = await Promise.all([api("/api/models"), api("/api/referral")]);
-  $("model-discount").textContent = `你已使用邀請碼，實際扣款是上列價格的 ${zhe(referral.discount_percent)}。`;
+  $("model-discount").textContent = `你已使用邀請碼，實際扣款是下表價格的 ${zhe(referral.discount_percent)}。`;
   $("model-discount").classList.toggle("d-none", !referral.discount_active);
   const tbody = $("model-list");
   if (!rows.length) return emptyRow(tbody, 8, "站長還沒開放任何模型");

@@ -150,7 +150,7 @@ python -m app.cli credit --email 你的email --usd 5 --note 測試 --operation-i
 - `cache_control`、`context_management`、`service_tier: "auto"` 會被站方拿掉（前者避免上游收「寫入快取」的較高費用，後者要 beta 標頭才能用）；`anthropic-beta` 標頭不轉送；上游代執行的工具（web search、code execution）、PDF 文件、`speed: "fast"`（兩倍價）會被拒絕，所以 Claude Code 內建的 WebSearch 不能用。
 - 站方沒有 `/v1/messages/count_tokens`，請求會收到 404（不收費），後續行為取決於工具版本。
 
-**Codex CLI**（0.134.0 以上）：建立獨立的 `~/.codex/relay.config.toml`（Windows：`%USERPROFILE%\.codex\relay.config.toml`），key 放在環境變數 `RELAY_API_KEY`，用 `codex --profile relay` 啟動。不要寫進 `config.toml`，否則原本登入的 GPT 模型也會全部送到本站：
+**Codex CLI**（0.134.0 以上）：建立獨立的 `~/.codex/relay.config.toml`（Windows：`%USERPROFILE%\.codex\relay.config.toml`），key 放在環境變數 `RELAY_CODEX_API_KEY`，用 `codex --profile relay` 啟動。不要寫進 `config.toml`，否則原本登入的 GPT 模型也會全部送到本站：
 
 ```toml
 model = "YOUR_RESPONSES_MODEL"
@@ -160,7 +160,7 @@ web_search = "disabled"
 [model_providers.relay]
 name = "AI 模型轉發站"
 base_url = "https://relay.example.com/v1"
-env_key = "RELAY_API_KEY"
+env_key = "RELAY_CODEX_API_KEY"
 wire_api = "responses"
 ```
 

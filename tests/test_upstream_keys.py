@@ -242,3 +242,20 @@ def test_state_file_is_json_list(tmp_path):
     path = tmp_path / "pool.json"
     UpstreamKeyPool(path).pick(pool_config(K1, K2), 7)
     assert [row[:2] for row in json.loads(path.read_text(encoding="utf-8"))] == [["fake", 7]]
+
+
+def test_late_rejection_never_shortens_the_rest(pool, clock):
+    """兩個進行中的請求先後被拒絕：後到的「60 秒」不能蓋掉先到的「3600 秒」；更久的才更新。"""
+    up = pool_config(K1, K2)
+    for name, wait in ((K1, "3600"), (K1, "60")):
+        pool.rate_limited(up, name, wait)
+    pool.pause("free", "3600")
+    pool.pause("free", "60")
+    clock.now += 3000
+    assert pool.pick(up, 1) == K2 and pool.paused("free")
+    pool.rate_limited(up, K1, "7200")
+    pool.pause("free", "7200")
+    clock.now += 3000
+    assert pool.pick(up, 2) == K2 and pool.paused("free")
+    clock.now += 4300
+    assert pool.pick(up, 3) == K1 and not pool.paused("free")

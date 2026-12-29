@@ -259,6 +259,18 @@ def test_app_js_usage_statuses_and_awaiting_verification():
         assert f"u.{field}" in js
 
 
+def test_payment_details_can_all_be_hidden_when_order_is_closed():
+    """已付款或過期的訂單不能再看到金額、地址、QR code：重複轉帳系統認不出來。"""
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    for field in ("order-amount", "order-address", "order-qr", "order-countdown"):
+        before = html[:html.index(f'id="{field}"')]
+        block = before[before.rindex("pay-info"):]
+        assert block.count("<div") >= block.count("</div>"), f"{field} 不在 pay-info 區塊裡"
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert 'const payable = status === "pending" && left > 0;' in js
+    assert 'querySelectorAll(".pay-info")) node.classList.toggle("d-none", !payable)' in js
+
+
 def test_app_js_auth_401_and_stale_token_handling():
     js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
     assert "err.status === 401 && !getToken()" not in js

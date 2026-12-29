@@ -273,6 +273,18 @@ async def test_create_and_delete_model(ah):
     assert "vendor/big-model" not in ah.app.state.settings.models
 
 
+async def test_free_route_is_visible_and_can_be_cleared(ah):
+    """免費路由要看得到、改得掉：藏在設定檔裡的話，換了模型仍會先送到舊的免費模型。"""
+    r = await ah.put_model("gpt-test", free_upstream="fake", free_upstream_model="old-free", free_max_output_tokens="50")
+    assert r.status_code == 200, r.text
+    shown = (await ah.client.get("/admin/api/models")).json()["models"][0]
+    assert (shown["free_upstream"], shown["free_upstream_model"], shown["free_max_output_tokens"]) == ("fake", "old-free", 50)
+
+    r = await ah.put_model("gpt-test", free_upstream="", free_upstream_model="", free_max_output_tokens="")
+    assert r.status_code == 200, r.text
+    assert (r.json()["free_upstream"], r.json()["free_upstream_model"], r.json()["free_max_output_tokens"]) == ("", "", None)
+
+
 async def test_switching_model_kind_clears_unused_prices(ah):
     """後台把對話模型改成圖片模型時，網頁會把用不到的欄位送空字串（= 用預設值）。"""
     r = await ah.put_model("gpt-test", kind="image", image_price="0.04", cost_image_price="0.03", input_price="", output_price="",

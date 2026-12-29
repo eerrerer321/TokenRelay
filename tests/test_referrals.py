@@ -4,9 +4,9 @@ import asyncio
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
-from app import billing, referrals
+from app import billing, referrals, relay
 from app.billing import place_hold, settle
 from app.config import load_settings
 from app.db import utcnow
@@ -402,3 +402,44 @@ async def test_site_code_gets_discount_but_nobody_gets_paid(h):
         # 停用他自己的個人碼，只影響他推薦的人，不影響他的站長碼折扣
         await referrals.set_active(s, late_id, False)
     assert (await summary(h.client, late))["discount_active"]
+
+
+async def test_usage_held_while_code_is_disabled_never_pays_even_after_restore(h):
+    """停用期間的消費不補發：停用時預扣的，恢復後才結案也不能發回饋。"""
+    _, _, args = await invited(h)
+    for disabled_during_hold, reward in ((True, 0), (False, 100)):
+        async with h.sm.begin() as s:
+            await s.execute(update(ReferralCode).values(is_active=not disabled_during_hold))
+        uid = await place_hold(h.sm, **args)
+        await settle(h.sm, uid, status="interrupted", cost=1000, upstream_cost=0)
+        async with h.sm.begin() as s:
+            await s.execute(update(ReferralCode).values(is_active=True))
+        async with h.sm.begin() as s:
+            await resolve_usage(s, uid, net_cost_micro=1000, note="verified")
+        assert await h.balance() == reward
+
+
+async def test_discount_and_reward_use_the_same_moment(h, monkeypatch):
+    """驗證 key 之後、預扣之前才補填邀請碼：這一筆照原價收，推薦人也不拿回饋；下一筆才開始算。"""
+    await h.add_model()
+    h.app.state.settings.referral_rate_bp = 1000
+    await h.register_login()
+    bob, bob_id = await register(h.client, "", "bob@example.com")
+    key = await h.create_key(bob)
+    await h.credit("bob@example.com", 1_000_000)
+    real = relay.place_hold
+
+    async def attach_first(sm, **kwargs):
+        async with sm.begin() as s:
+            await referrals.attach(s, bob_id, 1)
+        return await real(sm, **kwargs)
+
+    monkeypatch.setattr(relay, "place_hold", attach_first)
+    assert (await post_chat(h, key, chat_body())).status_code == 200
+    paid = 1_000_000 - await h.balance("bob@example.com")
+    assert (paid, await h.balance()) == (50, 0)
+
+    monkeypatch.setattr(relay, "place_hold", real)
+    assert (await post_chat(h, key, chat_body())).status_code == 200
+    assert 1_000_000 - await h.balance("bob@example.com") - paid == 49
+    assert await h.balance() == 4

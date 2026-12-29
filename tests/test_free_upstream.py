@@ -4,8 +4,11 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from app import relay
+from app.billing import upstream_spend_today
 from app.config import ConfigError, UpstreamConfig, load_settings
 from app.models import UsageLog
+from app.reconciliation import resolve_usage
 from tests.conftest import auth
 from tests.test_config import UPSTREAM, write
 from tests.test_upstream_keys import BODY, K1, K2, KeyedUpstream, pool_config
@@ -161,3 +164,79 @@ def test_config_mistakes(tmp_path, extra, expected):
     with pytest.raises(ConfigError) as exc:
         load_settings(write(tmp_path, model(extra)))
     assert expected in str(exc.value)
+
+
+async def test_free_upstream_over_hold_is_skipped_until_reviewed(h, routed):
+    """免費上游超額後，對帳結案前都改走付費上游；其他模型不受影響，結案後恢復。"""
+    _, key = await h.user_with_key(credit_micro=CREDIT)
+    h.upstream.prompt_tokens = 5000
+    assert (await chat(h, key)).status_code == 200
+    usage = await last_usage(h)
+    assert (usage.status, usage.upstream) == ("over_hold", "free")
+
+    h.upstream.prompt_tokens = 10
+    settings = h.app.state.settings
+    settings.models["other"] = settings.models["gpt-test"].model_copy(update={"name": "other"})
+    routed.seen.clear()
+    assert (await chat(h, key)).status_code == 200 and routed.seen == [K1]
+    assert (await chat(h, key, model="other")).status_code == 200 and routed.seen == [K1, FREE]
+    async with h.sm.begin() as s:
+        await resolve_usage(s, usage.id, net_cost_micro=usage.hold_micro, note="已核對")
+    assert (await chat(h, key)).status_code == 200 and routed.seen == [K1, FREE, FREE]
+
+
+async def test_settlement_recovery_keeps_the_free_upstream(h, routed, monkeypatch):
+    _, key = await h.user_with_key(credit_micro=CREDIT)
+
+    async def broken(*args, **kwargs):
+        raise ConnectionError("模擬資料庫持續寫入失敗")
+
+    monkeypatch.setattr(relay, "settle", broken)
+    assert (await chat(h, key)).status_code == 200 and routed.seen == [FREE]
+    monkeypatch.undo()
+    await h.restart()
+    row = await last_usage(h)
+    assert (row.status, row.upstream, row.cost_micro, row.upstream_cost_micro) == ("ok", "free", CHARGE, 0)
+
+
+@pytest.mark.parametrize("paid_mode, status, spend", [("ok", "ok", 30 + 25), ("reject", "upstream_error", 30)])
+async def test_cost_reported_by_a_failed_free_answer_is_kept(h, routed, paid_mode, status, spend):
+    """免費上游回錯誤卻附了花費：改走付費上游後，兩邊的花費都要算進站方支出（使用者只收一次）。"""
+    _, key = await h.user_with_key(credit_micro=CREDIT)
+
+    class ChargedError(KeyedUpstream):
+        async def handle_async_request(self, request):
+            if request.headers["authorization"].endswith(FREE):
+                return httpx.Response(200, request=request, json={
+                    "error": {"message": "failed"}, "usage": {"cost": 0.00003, "opencode": {"allowance": 0.00001}}})
+            if paid_mode == "reject":
+                return httpx.Response(400, json={"error": {"message": "bad"}}, request=request)
+            return await super().handle_async_request(request)
+
+    async with httpx.AsyncClient(transport=ChargedError(h.upstream.transport)) as client:
+        before, h.app.state.http = h.app.state.http, client
+        r = await chat(h, key)
+        h.app.state.http = before
+    assert r.status_code == (200 if paid_mode == "ok" else 400)
+    row = await last_usage(h)
+    assert (row.status, row.upstream_cost_micro, row.upstream_allowance_micro) == (status, spend, 10)
+    async with h.sm() as s:
+        assert await upstream_spend_today(s) == spend
+    assert await h.balance() == CREDIT - (CHARGE if paid_mode == "ok" else 0)
+
+
+async def test_upstream_without_key_gets_no_auth_header(h, routed):
+    """不需要 key 的上游：空的 Bearer 標頭會被真實的 HTTP 傳輸層拒絕，整個不要送。"""
+    _, key = await h.user_with_key(credit_micro=CREDIT)
+    h.app.state.settings.upstreams["free"] = UpstreamConfig(name="free", base_url="http://upstream/v1")
+    sent = []
+
+    async def handler(request):
+        sent.append(request.headers)
+        return httpx.Response(200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        before, h.app.state.http = h.app.state.http, client
+        assert (await chat(h, key)).status_code == 200
+        h.app.state.http = before
+    assert len(sent) == 1 and "authorization" not in sent[0] and "x-api-key" not in sent[0]

@@ -24,6 +24,7 @@ from app.billing import (
     MICRO,
     HoldRejected,
     apply_discount,
+    awaiting_review,
     calc_cost,
     estimate_hold,
     format_usd,
@@ -557,7 +558,7 @@ class RelayJob:
 
     def __init__(self, state, auth: KeyAuth, model: ModelConfig, upstream: UpstreamConfig, content: bytes,
                  hold: int, usage_id: int, api: ApiFormat = CHAT_API, cost: Callable[[Usage], int] | None = None,
-                 *, budget_reserve: int | None = None, discount_bp: int = 0):
+                 *, budget_reserve: int | None = None, discount_bp: int = 0, free_allowed: bool = True):
         self.sm = state.sessionmaker
         self.http: httpx.AsyncClient = state.http
         self.limiter = state.limiter
@@ -571,6 +572,8 @@ class RelayJob:
         self.key_pool = state.upstream_keys
         self.upstream_key = ""  # 這次實際用的那把；送出前才從共用池挑（見 _open_with_pool）
         self.free = False  # 這次是不是由免費上游回答
+        self.free_allowed = free_allowed
+        self.failed_free = (0, 0)  # 免費上游回了錯誤、卻仍回報的（花費, 方案額度），micro-USD
         self._use_upstream(upstream)
         self.settled = False
         self.db_settled = False
@@ -605,7 +608,16 @@ class RelayJob:
         return calc_cost(usage[0], usage[1], self.model.input_price_micro, self.model.output_price_micro or 0,
                          cached_tokens=usage[2], cached_input_price_micro=self.model.cached_input_price_micro)
 
-    def upstream_spend(self, usage: Usage | None) -> tuple[int | None, bool | None, int | None]:
+    def upstream_spend(self, usage: Usage | None, *, rejected: bool = False) -> tuple[int | None, bool | None, int | None]:
+        """這個請求總共花了站方多少：回答的上游，加上先失敗的免費上游回報的花費。rejected = 回答的上游明確沒收費。"""
+        spend, estimated, allowance = self._answer_spend(usage)
+        extra_spend, extra_allowance = self.failed_free
+        if extra_spend and spend is None and rejected:
+            spend, estimated = 0, False
+        return (spend + extra_spend if spend is not None else None, estimated,
+                (allowance or 0) + extra_allowance if extra_allowance else allowance)
+
+    def _answer_spend(self, usage: Usage | None) -> tuple[int | None, bool | None, int | None]:
         """（上游收站方多少、是不是估的、用掉多少 opencode Go 方案額度）。用於收益試算，不影響收費。
 
         上游有回報 cost 就用回報值（opencode Go 額度內是 0，額度另外記）；沒有就用進價 × token 數或每張進價估算；
@@ -669,7 +681,8 @@ class RelayJob:
         cached_tokens = usage[2] if usage else None
         try:
             try:
-                spend, estimated, allowance = self.upstream_spend(usage)
+                spend, estimated, allowance = self.upstream_spend(
+                    usage, rejected=status in ("upstream_error", "upstream_unreachable"))
             except Exception:  # 只是收益試算用的數字，算錯也不能讓這筆停在 pending
                 log.exception("用量 #%s 的上游花費算不出來", self.usage_id)
                 spend = estimated = allowance = None
@@ -685,8 +698,9 @@ class RelayJob:
                     "upstream_cost_estimated": estimated,
                     "upstream_allowance": allowance,
                 }
-                if self.free:
-                    settle_kwargs["upstream"] = self.upstream.name
+                served_by = self.upstream.name if self.free else None
+                if served_by:
+                    settle_kwargs["upstream"] = served_by
                 if self.upstream_request_id is not None:
                     settle_kwargs["request_id"] = self.upstream_request_id
                 for attempt in range(1, self.SETTLE_ATTEMPTS + 1):
@@ -716,6 +730,7 @@ class RelayJob:
                                 upstream_cost_estimated=estimated,
                                 upstream_allowance=allowance,
                                 request_id=self.upstream_request_id,
+                                upstream=served_by,
                             )
                             try:
                                 persist_settlement_intent(self.sm, intent)
@@ -801,7 +816,7 @@ class RelayJob:
         只在還沒收到內容時切換；已經開始串流才出錯，不能再從頭送一次給使用者。
         """
         free = self.settings.upstreams.get(self.model.free_upstream)
-        if free is None or self.key_pool.paused(free.name):
+        if free is None or not self.free_allowed or self.key_pool.paused(free.name):
             return None
         if (self.api.anthropic and not free.anthropic_base_url) or (self.api.path == "/responses" and not free.responses):
             return None  # 免費上游沒有這種格式的入口
@@ -834,16 +849,28 @@ class RelayJob:
                 body[name] = min(body[name], limit)
         return encode_upstream_body(body)
 
-    @staticmethod
-    async def _is_json_error(resp: httpx.Response) -> bool:
-        """HTTP 200 但內容是錯誤。讀過的內容會留在 resp 裡，後面照常再讀一次。"""
+    async def _is_json_error(self, resp: httpx.Response) -> bool:
+        """HTTP 200 但內容是錯誤。讀過的內容會留在 resp 裡，後面照常再讀一次。
+
+        錯誤裡仍附了花費就先記下來：接著會改走付費上游，不記的話站方支出會少算。
+        """
         if "application/json" not in resp.headers.get("content-type", "").lower():
             return False
         try:
             data = json.loads(await resp.aread())
         except ValueError:
             return True
-        return not isinstance(data, dict) or is_error_payload(data)
+        if not isinstance(data, dict):
+            return True
+        if not is_error_payload(data):
+            return False
+        reported = strip_upstream_cost(data)
+        opencode = reported.get("opencode")
+        self.failed_free = (
+            reported_usd_to_micro(reported.get("cost")) or 0,
+            (reported_usd_to_micro(opencode.get("allowance")) or 0) if isinstance(opencode, dict) else 0,
+        )
+        return True
 
     async def _open_with_pool(self, content: bytes) -> httpx.Response:
         """上游有多把 key 時，這把被拒絕（驗證失敗、額度或流量受限）就換下一把重送；全部被拒絕才回傳最後的錯誤。
@@ -870,7 +897,9 @@ class RelayJob:
             await resp.aclose()
 
     async def _send(self, key: str, content: bytes) -> httpx.Response:
-        if self.api.anthropic and self.upstream.anthropic_auth == "x-api-key":
+        if not key:  # 不需要 key 的上游：空的 Bearer 標頭格式不合法，送不出去
+            key_header = {}
+        elif self.api.anthropic and self.upstream.anthropic_auth == "x-api-key":
             key_header = {"x-api-key": key}
         else:
             key_header = {"Authorization": f"Bearer {key}"}
@@ -1060,6 +1089,10 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
     # 預扣和結算用同一個折扣：送出後才改設定或停用邀請碼，不影響這一筆
     discount_bp = state.settings.referral_discount_bp if auth.referred else 0
     hold = apply_discount(hold, discount_bp)
+    free_allowed = True
+    if model.free_upstream:
+        async with state.sessionmaker() as session:
+            free_allowed = not await awaiting_review(session, model.free_upstream, model.name)
     limiter = state.limiter
     if not limiter.try_acquire(auth.user_id):
         raise OpenAIError(
@@ -1070,7 +1103,8 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
             state.sessionmaker, user_id=auth.user_id, api_key_id=auth.api_key_id,
             model=model.name, stream=stream, hold=hold, upstream=upstream.name,
             daily_limit=state.settings.daily_upstream_limit_micro, budget_reserve=budget_reserve,
-            referral_rate_bp=state.settings.referral_rate_bp,
+            # 跟折扣看同一個時間點的資格：沒打折的這一筆，推薦人也不拿回饋
+            referral_rate_bp=state.settings.referral_rate_bp if auth.referred else 0,
             referral_monthly_cap_micro=state.settings.referral_monthly_cap_micro,
         )
     except HoldRejected as exc:
@@ -1092,4 +1126,4 @@ async def start_job(state, auth: KeyAuth, model: ModelConfig, upstream: Upstream
         raise
 
     return RelayJob(state, auth, model, upstream, content, hold, usage_id, api, cost, budget_reserve=budget_reserve,
-                    discount_bp=discount_bp)
+                    discount_bp=discount_bp, free_allowed=free_allowed)

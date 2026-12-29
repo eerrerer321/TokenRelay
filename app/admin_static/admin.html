@@ -348,6 +348,14 @@
             <div class="form-text" id="f-fetch-hint"></div>
           </div>
 
+          <div class="col-12" data-kinds="chat"><hr class="my-1"><h3 class="h6 mb-0">免費優先（先送免費上游，不行才走上面的上游）</h3></div>
+          <div class="col-md-4" data-kinds="chat"><label class="form-label" for="f-free-upstream">免費上游</label>
+            <select class="form-select" id="f-free-upstream" name="free_upstream"></select></div>
+          <div class="col-md-4" data-kinds="chat"><label class="form-label" for="f-free-model">免費上游的模型名稱</label>
+            <input class="form-control" id="f-free-model" name="free_upstream_model" maxlength="200"></div>
+          <div class="col-md-4" data-kinds="chat"><label class="form-label" for="f-free-max">免費的輸出上限（留空 = 不另外限制）</label>
+            <input class="form-control" id="f-free-max" name="free_max_output_tokens" inputmode="numeric"></div>
+
           <div class="col-12"><hr class="my-1"><h3 class="h6 mb-0">進價（用於每日預算、利潤和倍數）</h3></div>
           <div class="col-md-6" data-kinds="image"><label class="form-label" for="f-cost-image">每張最高進價（美元）</label>
             <input class="form-control" id="f-cost-image" name="cost_image_price" inputmode="decimal"></div>

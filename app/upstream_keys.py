@@ -104,7 +104,10 @@ class UpstreamKeyPool:
     def pause(self, name: str, retry_after: str | None = None) -> None:
         """免費上游整個先休息（額度跟著站方帳號走，對所有使用者都一樣）。"""
         seconds = retry_after_seconds(retry_after, FREE_PAUSE_SECONDS)
-        self._paused[name] = self._now() + seconds
+        until = self._now() + seconds
+        if until <= self._paused.get(name, 0):  # 較晚回來的錯誤不能縮短原本的休息時間
+            return
+        self._paused[name] = until
         log.warning("免費上游 %s 暫時不能用，%s 秒內直接走付費上游", name, seconds)
 
     def paused(self, name: str) -> bool:
@@ -116,7 +119,10 @@ class UpstreamKeyPool:
     def _cool(self, upstream: UpstreamConfig, key: str, seconds: int) -> None:
         if len(upstream.keys) == 1:
             return
-        self._cooldowns[upstream.name, fingerprint(key)] = self._now() + seconds
+        slot, until = (upstream.name, fingerprint(key)), self._now() + seconds
+        if until <= self._cooldowns.get(slot, 0):  # 較晚回來的錯誤不能縮短原本的休息時間
+            return
+        self._cooldowns[slot] = until
         log.warning("上游 %s 的 %s 被拒絕，%s 秒內先改用其他 key", upstream.name, upstream.key_label(key), seconds)
 
     def _bind(self, upstream: UpstreamConfig, slot: tuple[str, int], fp: str, now: float) -> None:

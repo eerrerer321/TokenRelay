@@ -144,6 +144,7 @@ class SettlementIntent:
     request_id: str | None = None
     referral_rate_bp: int | None = None
     referral_monthly_cap_micro: int | None = None
+    upstream: str | None = None  # 實際服務的上游跟預扣時不同（改由免費上游回答）才有；舊版的檔案沒有這欄
 
 
 def database_key(sm: async_sessionmaker) -> str:
@@ -235,6 +236,9 @@ def _parse_intent_payload(raw: bytes, expected_db_key: str) -> SettlementIntent:
     referral_monthly_cap_micro = _opt_int(data.get("referral_monthly_cap_micro"))
     if referral_monthly_cap_micro is not None and referral_monthly_cap_micro < 0:
         raise ValueError("referral_monthly_cap_micro 無效")
+    upstream = data.get("upstream")
+    if upstream is not None and not (isinstance(upstream, str) and 0 < len(upstream) <= 100):
+        raise ValueError("upstream 無效")
     return SettlementIntent(
         usage_id=usage_id,
         cost=cost,
@@ -249,6 +253,7 @@ def _parse_intent_payload(raw: bytes, expected_db_key: str) -> SettlementIntent:
         request_id=sanitize_request_id(data.get("request_id")),
         referral_rate_bp=referral_rate_bp,
         referral_monthly_cap_micro=referral_monthly_cap_micro,
+        upstream=upstream,
     )
 
 

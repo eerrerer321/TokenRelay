@@ -61,7 +61,7 @@ class ExchangeRate:
                     resp.raise_for_status()
                     self.value = parse_usd_rate(resp.content)
                     self.next_fetch = time.monotonic() + REFRESH_SECONDS
-                except (httpx.HTTPError, ValueError) as exc:
+                except Exception as exc:  # 只是參考資料：對方給什麼怪東西都算抓不到，並隔一段時間再試
                     log.warning("抓不到海關匯率：%s", type(exc).__name__)
                     self.next_fetch = time.monotonic() + RETRY_SECONDS
             return self.value

@@ -54,3 +54,18 @@ async def test_endpoint_needs_login_and_tolerates_unreachable_source(h):
     h.upstream.mode = "connect_error"
     r = await h.client.get("/api/exchange-rate", headers=auth(token))
     assert r.status_code == 200 and r.json() == {"rate": None}
+
+
+@pytest.mark.parametrize("content", [payload(buy="9e999999", sell="9e999999"), b"[" * 200_000],
+                         ids=["huge", "deep"])
+async def test_extreme_source_data_backs_off_instead_of_failing(content):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(200, content=content)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        rate = ExchangeRate(http)
+        assert await rate.get() is None and await rate.get() is None
+    assert len(calls) == 1

@@ -1,5 +1,6 @@
 """工具設定頁的思考程度：從公開模型資料庫比對、快取、來源故障時不影響網站。"""
 
+import asyncio
 import json
 
 import httpx
@@ -64,3 +65,27 @@ async def test_endpoint_needs_login_and_tolerates_unreachable_source(h):
     h.upstream.mode = "connect_error"
     r = await h.client.get("/api/model-efforts", headers=auth(token))
     assert r.status_code == 200 and r.json() == {}
+
+
+async def test_extreme_data_and_slow_download_back_off(h, monkeypatch):
+    """巢狀太深、或一直慢慢傳不完：放棄並隔一段時間再試，不能讓請求 500 或一直等。"""
+    await h.add_model()
+    monkeypatch.setattr("app.model_efforts.FETCH_SECONDS", 0.05)
+
+    async def slow():
+        while True:
+            yield b" "
+            await asyncio.sleep(0.01)  # 每次都有收到資料，httpx 自己的逾時不會觸發
+
+    for body in (b"[" * 200_000, slow()):
+        calls = []
+
+        def handler(request):
+            calls.append(1)
+            return httpx.Response(200, content=body)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            efforts = ModelEfforts(http)
+            for _ in range(2):
+                assert await asyncio.wait_for(efforts.get(h.app.state.settings), 3) == {}
+        assert len(calls) == 1

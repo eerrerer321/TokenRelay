@@ -157,6 +157,8 @@ def _model_out(m) -> dict:
             "cost_input_price": _price(m.cost_input_price_micro),
             "cost_output_price": _price(m.cost_output_price_micro),
             "cost_cached_input_price": _price(m.cost_cached_input_price_micro),
+            "free_upstream": m.free_upstream, "free_upstream_model": m.free_upstream_model,
+            "free_max_output_tokens": m.free_max_output_tokens,
             "max_output_tokens": m.max_output_tokens, "max_tokens_field": m.max_tokens_field,
             "image_tokens": m.image_tokens, "tools": "true" if m.tools else "false"}
 

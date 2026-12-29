@@ -143,7 +143,8 @@ async def upstream_spend_today(session: AsyncSession) -> int:
     day_start = taiwan_day_start(utcnow())
     spend = case(
         (UsageLog.status == "pending", func.coalesce(DailyBudgetReserve.reserve_micro, UsageLog.hold_micro)),
-        (UsageLog.status.in_(("upstream_error", "upstream_unreachable")), 0),
+        # 上游明確拒絕就是 0；只有免費上游先收了錢才失敗時，這裡才會有數字
+        (UsageLog.status.in_(("upstream_error", "upstream_unreachable")), func.coalesce(UsageLog.upstream_cost_micro, 0)),
         else_=func.coalesce(UsageLog.upstream_cost_micro, DailyBudgetReserve.reserve_micro, UsageLog.cost_micro, 0),
     )
     stmt = (
@@ -214,8 +215,23 @@ async def accrue_referral(
 async def save_referral_terms(
     session: AsyncSession, usage_id: int, user_id: int, rate_bp: int, monthly_cap_micro: int | None,
 ) -> None:
-    if rate_bp and await session.scalar(select(Referral.id).where(Referral.invitee_id == user_id)):
+    """記下這筆預扣適用的回饋條件。邀請碼停用時不記：停用期間的消費，恢復後才結案也不補發。"""
+    if rate_bp and await session.scalar(
+        select(Referral.id).join(ReferralCode, ReferralCode.user_id == Referral.inviter_id)
+        .where(Referral.invitee_id == user_id, ReferralCode.is_active.is_(True))
+    ):
         session.add(ReferralTerms(usage_id=usage_id, rate_bp=rate_bp, monthly_cap_micro=monthly_cap_micro))
+
+
+async def awaiting_review(session: AsyncSession, upstream: str, model: str) -> bool:
+    """這個上游的這個模型有超額（over_hold）還沒對帳結案：結案前先不要再用，重啟也不能繞過。"""
+    from app.reconciliation import UsageResolution
+
+    return await session.scalar(
+        select(UsageLog.id).outerjoin(UsageResolution, UsageResolution.usage_id == UsageLog.id)
+        .where(UsageLog.status == "over_hold", UsageLog.upstream == upstream,
+               UsageLog.model == model, UsageResolution.usage_id.is_(None)).limit(1)
+    ) is not None
 
 
 async def place_hold(
@@ -237,15 +253,7 @@ async def place_hold(
         raise ValueError(f"預算保留金額不可為負：{budget_reserve}")
     effective_reserve = max(hold, budget_reserve) if budget_reserve is not None else hold
     async with sm.begin() as session:
-        # 由對帳交易結案後才恢復同一上游、同一模型，重啟也不能繞過。
-        from app.reconciliation import UsageResolution
-
-        paused = await session.scalar(
-            select(UsageLog.id).outerjoin(UsageResolution, UsageResolution.usage_id == UsageLog.id)
-            .where(UsageLog.status == "over_hold", UsageLog.upstream == upstream,
-                   UsageLog.model == model, UsageResolution.usage_id.is_(None)).limit(1)
-        )
-        if paused is not None:
+        if await awaiting_review(session, upstream, model):
             raise HoldRejected("over_hold")
         if daily_limit is not None:
             bind = session.get_bind()
@@ -372,6 +380,7 @@ async def settle_abandoned_holds(sm: async_sessionmaker) -> int:
             "upstream_allowance": intent.upstream_allowance,
             "referral_rate_bp": intent.referral_rate_bp or 0,
             "referral_monthly_cap_micro": intent.referral_monthly_cap_micro,
+            "upstream": intent.upstream,
         }
         if intent.request_id is not None:
             kwargs["request_id"] = intent.request_id

@@ -252,8 +252,28 @@ $("tab-login").addEventListener("submit", (event) => {
       showMfa(data.mfa_token);
       return;
     }
+    remindTotp = true;  // 只用密碼就能登入 = 還沒開兩步驟驗證
     finishLogin(data.token);
   });
+});
+
+// 首次登入時建議開啟兩步驟驗證。每個帳號在同一個瀏覽器只提醒一次，記在 localStorage，不送到伺服器
+let remindTotp = false;
+
+function showTotpReminder(userId) {
+  remindTotp = false;
+  const key = "totp_reminded_" + userId;
+  try {
+    if (localStorage.getItem(key)) return;
+    localStorage.setItem(key, "1");
+  } catch { /* 瀏覽器禁止儲存：下次登入會再提醒 */ }
+  if (currentView() === "security") return;  // 已經在設定頁，不用再提醒
+  bootstrap.Modal.getOrCreateInstance($("totp-remind-modal")).show();
+}
+
+$("totp-remind-go").addEventListener("click", () => {
+  bootstrap.Modal.getInstance($("totp-remind-modal"))?.hide();
+  location.hash = "#security";
 });
 
 $("mfa-form").addEventListener("submit", (event) => {
@@ -440,27 +460,27 @@ function opencodeModel(model, efforts) {
     ? { variants: Object.fromEntries(efforts.map((e) => [e, { reasoningEffort: e }])) } : {}) };
 }
 
-function opencodeConfig(model, efforts) {
-  return JSON.stringify({
-    $schema: "https://opencode.ai/config.json",
-    provider: {
-      tokenrelay: {
-        npm: "@ai-sdk/openai-compatible",
-        name: "Token Relay",
-        options: {
-          baseURL: location.origin + "/v1",
-          apiKey: "{env:RELAY_API_KEY}",
-        },
-        models: {
-          [model]: opencodeModel(model, efforts),
-        },
+function opencodeProvider(model, efforts) {
+  return {
+    tokenrelay: {
+      npm: "@ai-sdk/openai-compatible",
+      name: "Token Relay",
+      options: {
+        baseURL: location.origin + "/v1",
+        apiKey: "{env:RELAY_API_KEY}",
+      },
+      models: {
+        [model]: opencodeModel(model, efforts),
       },
     },
-  }, null, 2);
+  };
+}
+
+function opencodeConfig(model, efforts) {
+  return JSON.stringify({ $schema: "https://opencode.ai/config.json", provider: opencodeProvider(model, efforts) }, null, 2);
 }
 
 function opencodeInstallScript(model, efforts) {
-  const baseUrl = location.origin + "/v1";
   return [
     "& {",
     "  $ErrorActionPreference = 'Stop'",
@@ -479,13 +499,16 @@ function opencodeInstallScript(model, efforts) {
     "  if (-not $cfg.PSObject.Properties['provider'] -or -not $cfg.provider) {",
     "    $cfg | Add-Member -NotePropertyName 'provider' -NotePropertyValue ([PSCustomObject]@{}) -Force",
     "  }",
-    "  $entry = [PSCustomObject]@{",
-    "    npm = '@ai-sdk/openai-compatible'",
-    "    name = 'Token Relay'",
-    `    options = [PSCustomObject]@{ baseURL = ${psQuote(baseUrl)}; apiKey = '{env:RELAY_API_KEY}' }`,
-    `    models = [PSCustomObject]@{ ${psQuote(model)} = (${psQuote(JSON.stringify(opencodeModel(model, efforts)))} | ConvertFrom-Json) }`,
+    // 逐欄合併：之前加過的模型、自己調的選項（例如 timeout）都留著，只更新本站需要的欄位
+    "  function Merge-Setting($target, $values) {",
+    "    foreach ($p in $values.PSObject.Properties) {",
+    "      $old = $target.PSObject.Properties[$p.Name]",
+    "      $object = [Management.Automation.PSCustomObject]",
+    "      if ($old -and $old.Value -is $object -and $p.Value -is $object) { Merge-Setting $old.Value $p.Value }",
+    "      else { $target | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force }",
+    "    }",
     "  }",
-    "  $cfg.provider | Add-Member -NotePropertyName 'tokenrelay' -NotePropertyValue $entry -Force",
+    `  Merge-Setting $cfg.provider (${psQuote(JSON.stringify(opencodeProvider(model, efforts)))} | ConvertFrom-Json)`,
     // 改寫後註解會消失，所以備份檔名帶時間：重跑時不會蓋掉最初那份
     "  if (Test-Path $file) { $bak = \"$file.$(Get-Date -Format yyyyMMdd-HHmmss).bak\"; Copy-Item -LiteralPath $file -Destination $bak -Force; Write-Host \"已備份：$bak\" }",
     `  ${psWriteUtf8NoBom("$file", "($cfg | ConvertTo-Json -Depth 20) + [Environment]::NewLine")}`,
@@ -513,7 +536,7 @@ function hermesConfig(model, efforts) {
   ].join("\n");
 }
 
-const hermesRun = (model) => `hermes -m ${model} --provider tokenrelay`;
+const hermesRun = (model) => `hermes -m ${/^[\w.:/+-]+$/.test(model) ? model : psQuote(model)} --provider tokenrelay`;
 
 function hermesInstallScript(model, efforts) {
   // 用 hermes 自己的指令改 config.yaml，只新增供應商，不動已經設好的預設模型
@@ -523,7 +546,7 @@ function hermesInstallScript(model, efforts) {
   ];
   const modelKey = model.replaceAll(".", "\\."); // hermes 用「.」分階層，模型名稱裡的點要跳脫
   const effort = hermesDefaultEffort(efforts);
-  const overrideKey = psQuote("agent.reasoning_overrides." + modelKey);
+  const overrideKey = "agent.reasoning_overrides." + modelKey;
   return [
     "& {",
     "  $ErrorActionPreference = 'Stop'",
@@ -531,7 +554,12 @@ function hermesInstallScript(model, efforts) {
     ...psReadKeyLines(),
     "  $dir = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:LOCALAPPDATA 'hermes' }",
     "  New-Item -ItemType Directory -Force -Path $dir | Out-Null",
-    "  foreach ($f in 'config.yaml', '.env') { $p = Join-Path $dir $f; if (Test-Path $p) { Copy-Item -LiteralPath $p -Destination \"$p.bak\" -Force; Write-Host \"已備份：$p.bak\" } }",
+    // 備份檔名帶時間，重跑才不會蓋掉最初那份；中途失敗就用它還原
+    "  $stamp = Get-Date -Format yyyyMMdd-HHmmss; $saved = @{}",
+    "  foreach ($f in 'config.yaml', '.env') { $p = Join-Path $dir $f; $saved[$p] = $null; if (Test-Path $p) { $saved[$p] = \"$p.$stamp.bak\"; Copy-Item -LiteralPath $p -Destination $saved[$p] -Force; Write-Host \"已備份：$($saved[$p])\" } }",
+    // 讀設定：沒設過回空字串；讀取失敗回 $null，不能當成沒設過
+    "  $read = { param($key) $out = @(hermes config get $key 2>&1); $ok = $LASTEXITCODE -eq 0; if ($ok) { (@($out | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join ' ').Trim() } elseif (\"$out\" -match 'not set') { '' } else { $null } }",
+    "  try {",
     "  $envFile = Join-Path $dir '.env'",
     "  $envLines = if (Test-Path $envFile) { @([IO.File]::ReadAllLines($envFile, [Text.Encoding]::UTF8)) } else { @() }",
     "  $envOut = @($envLines | Where-Object { $_ -notmatch '^\\s*RELAY_API_KEY\\s*=' }) + \"RELAY_API_KEY=$apiKey\"",
@@ -542,14 +570,23 @@ function hermesInstallScript(model, efforts) {
     ...set("providers.tokenrelay.transport", "chat_completions"),
     ...(efforts?.length ? set(`providers.tokenrelay.models.${modelKey}.reasoning_efforts`, `[${efforts.join(", ")}]`) : []),
     // 全新安裝還沒選過模型時，hermes 會先跳設定精靈；只有這種情況才設成預設
-    "  $ErrorActionPreference = 'Continue'; hermes config get model.default 2>$null | Out-Null",
-    `  if ($LASTEXITCODE -ne 0) { hermes config set model.provider tokenrelay | Out-Null; hermes config set model.default ${psQuote(model)} | Out-Null }`,
+    "  $ErrorActionPreference = 'Continue'; $default = & $read 'model.default'",
+    "  if ($null -eq $default) { Write-Warning '讀不到 Hermes 目前的預設模型，這項先不更動。' }",
+    "  if ($default -eq '') {",
+    ...set("model.provider", "tokenrelay"),
+    ...set("model.default", model),
+    "  }",
     // 使用者自己選過的強度不動
     ...(effort ? [
-      `  hermes config get ${overrideKey} 2>$null | Out-Null; $hasOverride = $LASTEXITCODE -eq 0`,
-      "  $effort = \"$(hermes config get agent.reasoning_effort 2>$null)\".Trim()",
-      `  if (-not $hasOverride -and $effort -in '', 'medium') { hermes config set ${overrideKey} ${effort} | Out-Null }`,
+      `  if ((& $read ${psQuote(overrideKey)}) -eq '' -and (& $read 'agent.reasoning_effort') -in '', 'medium') {`,
+      ...set(overrideKey, effort),
+      "  }",
     ] : []),
+    "  } catch {",
+    "    $ErrorActionPreference = 'Stop'; $reason = $_.Exception.Message",
+    "    foreach ($p in @($saved.Keys)) { if ($saved[$p]) { Copy-Item -LiteralPath $saved[$p] -Destination $p -Force } elseif (Test-Path $p) { Remove-Item -LiteralPath $p -Force } }",
+    "    throw \"$reason（已還原成執行前的設定）\"",
+    "  }",
     `  Write-Host ('完成！已更新 ' + $dir + ' 的 config.yaml 與 .env。請執行 ' + ${psQuote(hermesRun(model))}) -ForegroundColor Green`,
     "}",
   ].join("\n");
@@ -567,7 +604,8 @@ function codexConfig(model, efforts) {
     "[model_providers.relay]",
     'name = "AI 模型轉發站"',
     `base_url = ${JSON.stringify(location.origin + "/v1")}`,
-    'env_key = "RELAY_API_KEY"',
+    // 跟 OpenCode 用不同的名稱：共用的話，後設定的那把會連另一個工具的扣款帳號一起換掉
+    'env_key = "RELAY_CODEX_API_KEY"',
     'wire_api = "responses"',
   ].join("\n");
 }
@@ -582,11 +620,11 @@ function codexInstallScript(model, efforts) {
     "  New-Item -ItemType Directory -Force -Path $dir | Out-Null",
     "  $file = Join-Path $dir 'relay.config.toml'",
     `  $out = @(${codexConfig(model, efforts).split("\n").map(psQuote).join(", ")})`,
-    "  if (Test-Path $file) { Copy-Item -LiteralPath $file -Destination \"$file.bak\" -Force; Write-Host \"已備份：$file.bak\" }",
+    "  if (Test-Path $file) { $bak = \"$file.$(Get-Date -Format yyyyMMdd-HHmmss).bak\"; Copy-Item -LiteralPath $file -Destination $bak -Force; Write-Host \"已備份：$bak\" }",
     `  ${psWriteUtf8NoBom("$file", "($out -join [Environment]::NewLine) + [Environment]::NewLine")}`,
-    "  [Environment]::SetEnvironmentVariable('RELAY_API_KEY', $apiKey, 'User')",
-    "  $env:RELAY_API_KEY = $apiKey; $apiKey = $null",
-    "  Write-Host \"完成！已建立 $file 並儲存使用者環境變數 RELAY_API_KEY。請開新視窗執行 codex --profile relay。\" -ForegroundColor Green",
+    "  [Environment]::SetEnvironmentVariable('RELAY_CODEX_API_KEY', $apiKey, 'User')",
+    "  $env:RELAY_CODEX_API_KEY = $apiKey; $apiKey = $null",
+    "  Write-Host \"完成！已建立 $file 並儲存使用者環境變數 RELAY_CODEX_API_KEY。請開新視窗執行 codex --profile relay。\" -ForegroundColor Green",
     "}",
   ].join("\n");
 }
@@ -674,15 +712,26 @@ async function loadSetup() {
   const request = ++setupRequest;
   const select = $("setup-model");
   const previous = select.value;
+  let status = "";
   setupModels = [];
   select.replaceChildren();
   renderSetup("正在載入模型清單…");
   try {
-    // 思考程度抓不到就不寫，工具會用自己的預設
-    const [rows, efforts] = await Promise.all([api("/api/models"), api("/api/model-efforts").catch(() => ({}))]);
+    // 思考程度來自外部網站：最多等 3 秒就先顯示，晚到再補上；抓不到就不寫，工具會用自己的預設
+    const loadingEfforts = api("/api/model-efforts").catch(() => ({}));
+    const [rows, efforts] = await Promise.all([api("/api/models"),
+      Promise.race([loadingEfforts, new Promise((resolve) => setTimeout(resolve, 3000))])]);
     if (request !== setupRequest) return;
     setupModels = rows.filter((m) => m.kind === "chat" && typeof m.name === "string" && m.name.trim())
-      .map((m) => ({ ...m, efforts: efforts[m.name] }));
+      .map((m) => ({ ...m, efforts: efforts?.[m.name] }));
+    if (!efforts) {
+      status = "正在載入思考程度，指令稍後會自動更新…";
+      loadingEfforts.then((late) => {
+        if (request !== setupRequest) return;
+        setupModels = setupModels.map((m) => ({ ...m, efforts: late[m.name] }));
+        renderSetup();
+      });
+    }
   } catch (err) {
     if (request !== setupRequest) return;
     renderSetup("模型清單載入失敗，請重新整理後再試。");
@@ -693,7 +742,7 @@ async function loadSetup() {
   const preferred = setupModels.find((m) => m.name === previous) || setupModels.find((m) => m.tools && m.responses && m.messages)
     || setupModels[0];
   if (preferred) select.value = preferred.name;
-  renderSetup();
+  renderSetup(status);
 }
 
 $("setup-model").addEventListener("change", () => renderSetup());
@@ -911,8 +960,7 @@ function showOrder(order) {
   const [text, color] = DEPOSIT_STATUS[order.status] || [order.status, "secondary"];
   status.textContent = text;
   status.className = `badge text-bg-${color}`;
-  $("order-paid").classList.toggle("d-none", order.status !== "paid");
-  $("order-countdown-wrap").classList.toggle("d-none", order.status !== "pending");
+  renderOrderState();
   drawQr(order.to_address);
 
   if (order.status === "paid" && wasPending) {
@@ -920,6 +968,23 @@ function showOrder(order) {
     guarded(refreshMe);
   }
   startOrderTimers();
+}
+
+// 只有還能付款時才顯示金額、地址和 QR code：已付款或過期的訂單再轉一次，系統認不出是誰的錢
+function renderOrderState() {
+  const { status, expires_at: expiresAt } = currentOrder;
+  const left = new Date(expiresAt) - Date.now();
+  const payable = status === "pending" && left > 0;
+  for (const node of $("order-card").querySelectorAll(".pay-info")) node.classList.toggle("d-none", !payable);
+  $("order-paid").classList.toggle("d-none", status !== "paid");
+  $("order-closed").classList.toggle("d-none", payable || status === "paid");
+  $("order-closed").textContent = status === "pending"
+    ? "已超過付款期限，請不要再轉帳。如果剛剛已經轉了，請稍候，系統還會再等一段時間。"
+    : "這張訂單已過期，請不要再轉帳。要儲值請重新建立訂單。";
+  if (payable) {
+    $("order-countdown").textContent =
+      `${Math.floor(left / 60000)} 分 ${String(Math.floor((left % 60000) / 1000)).padStart(2, "0")} 秒`;
+  }
 }
 
 function drawQr(address, img = $("order-qr")) {
@@ -938,18 +1003,7 @@ function startOrderTimers() {
   clearInterval(countdownTimer);
   clearInterval(pollTimer);
   if (!currentOrder || currentOrder.status !== "pending") return;
-  const tick = () => {
-    const left = new Date(currentOrder.expires_at) - Date.now();
-    if (left <= 0) {
-      $("order-countdown").textContent = "已超過付款期限，請不要再轉帳（如果剛剛已經轉了，系統還會再等一段時間）";
-      return;
-    }
-    const min = Math.floor(left / 60000);
-    const sec = Math.floor((left % 60000) / 1000);
-    $("order-countdown").textContent = `${min} 分 ${String(sec).padStart(2, "0")} 秒`;
-  };
-  tick();
-  countdownTimer = setInterval(tick, 1000);
+  countdownTimer = setInterval(renderOrderState, 1000);
   // 待付款時定期查訂單狀態；離開儲值頁就停
   pollTimer = setInterval(() => {
     if (currentView() !== "deposit") return clearInterval(pollTimer);
@@ -1119,7 +1173,8 @@ $("reset-form").addEventListener("submit", (event) => {
 
 function clearPrivateView() {
   clearAlerts();
-  for (const id of ["new-key-modal", "recovery-modal"]) {
+  remindTotp = false;
+  for (const id of ["new-key-modal", "recovery-modal", "totp-remind-modal"]) {
     window.bootstrap?.Modal.getInstance($(id))?.hide();
   }
   $("new-key-value").value = "";
@@ -1177,8 +1232,10 @@ function route() {
   const collapse = bootstrap.Collapse.getInstance($("nav-links"));
   if (collapse) collapse.hide();
   guarded(async () => {
-    await refreshMe();
-    if (view === viewVersion && name === currentView() && !resetToken()) await LOADERS[name]();
+    const me = await refreshMe();
+    if (view !== viewVersion || name !== currentView() || resetToken()) return;
+    if (remindTotp) showTotpReminder(me.id);
+    await LOADERS[name]();
   });
 }
 

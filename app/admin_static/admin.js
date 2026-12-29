@@ -134,7 +134,8 @@ async function loadModels() {
     }))),
     el("td", {}, el("code", {}, m.name),
       m.kind === "chat" ? "" : el("span", { class: "badge text-bg-info ms-1" }, KIND_LABELS[m.kind] || m.kind)),
-    el("td", { class: "small" }, `${m.upstream} / ${m.upstream_model}`),
+    el("td", { class: "small" }, `${m.upstream} / ${m.upstream_model}`,
+      m.free_upstream ? el("div", {}, `免費優先：${m.free_upstream} / ${m.free_upstream_model}`) : ""),
     m.kind === "image" ? price(m.image_price && `${trimPrice(m.image_price)} / 張`) : price(m.input_price),
     price(m.kind === "chat" ? m.cached_input_price ?? m.input_price : null), price(m.output_price),
     m.kind === "image" ? price(m.cost_image_price && `${trimPrice(m.cost_image_price)} / 張`) : price(m.cost_input_price),
@@ -161,7 +162,7 @@ function toggleModel(model, input) {
 }
 
 // 表單欄位 → config.ini 的名稱
-const FIELDS = ["kind", "upstream", "upstream_model", "input_price", "cached_input_price", "output_price",
+const FIELDS = ["kind", "upstream", "upstream_model", "free_upstream", "free_upstream_model", "free_max_output_tokens", "input_price", "cached_input_price", "output_price",
   "image_price", "cost_image_price", "cost_input_price", "cost_cached_input_price", "cost_output_price", "max_output_tokens",
   "max_tokens_field", "image_tokens", "tools"];
 const PRICE_FIELDS = new Set(FIELDS.filter((f) => f.endsWith("_price")));
@@ -179,6 +180,7 @@ const REQUIRED_BY_KIND = { chat: ["input_price", "output_price"], embedding: ["i
 
 // 這個類型用不到的欄位：隱藏，儲存時清掉（寫回預設值）
 function fieldUsed(form, field) {
+  if (field.startsWith("free_") && !form.free_upstream.value) return false; // 沒選免費上游，另外兩格就沒有意義
   const box = form[field].closest("[data-kinds]");
   return !box || box.dataset.kinds.split(" ").includes(form.kind.value);
 }
@@ -233,6 +235,8 @@ function openModelForm(model) {
   resetUpstreamCatalog();
   manualCostDirty.clear();
   $("f-upstream").replaceChildren(...modelData.upstreams.map((u) => el("option", { value: u }, u)));
+  $("f-free-upstream").replaceChildren(el("option", { value: "" }, "不使用"),
+    ...modelData.upstreams.map((u) => el("option", { value: u }, u)));
   $("model-modal-title").textContent = model ? `編輯模型：${model.name}` : "新增模型";
   form.name.readOnly = Boolean(model);
   form.name.value = model ? model.name : "";
@@ -331,6 +335,11 @@ $("model-form").addEventListener("submit", (event) => {
   if (!editing || form.enabled.checked !== editing.enabled) values.enabled = form.enabled.checked ? "true" : "false";
   if (!editing && values.enabled === "true") delete values.enabled; // 預設就是開放
   const name = editing ? editing.name : form.name.value.trim();
+  const free = form.free_upstream.value;
+  // 換了主要的模型，免費路由卻沒跟著改：使用者會拿到舊模型，卻付新模型的價格
+  if (editing && fieldUsed(form, "free_upstream") && !("free_upstream_model" in values || "free_upstream" in values)
+      && ("upstream" in values || "upstream_model" in values)
+      && !confirm(`「免費優先」沒有改，仍會先送到 ${free} / ${editing.free_upstream_model}。\n確定它跟新的上游是同一個模型嗎？`)) return;
   guarded(async () => {
     await api(`/admin/api/models/${encodeURIComponent(name)}`, { method: editing ? "PUT" : "POST", body: { values } });
     bootstrap.Modal.getInstance($("model-modal")).hide();
@@ -613,8 +622,10 @@ function previewReferral() {
   const cap = toMicro($("ref-cap").value.trim() || "20");
   const percent = /^\d{1,3}(\.\d{1,2})?$/;
   const valid = percent.test(rate) && Number(rate) <= 100 && percent.test(discount) && Number(discount) <= 50 && cap > 0;
-  const paid = Math.round(10_000_000 * (1 - Number(discount) / 100));
-  const reward = Math.min(cap, Math.floor(paid * Number(rate) / 100));
+  // 換成萬分之幾的整數再算，跟後端一致；直接用小數乘會有誤差
+  const bp = (percentText) => Math.round(Number(percentText) * 100);
+  const paid = Math.ceil(10_000_000 * (10_000 - bp(discount)) / 10_000);
+  const reward = Math.min(cap, Math.floor(paid * bp(rate) / 10_000));
   $("ref-preview").textContent = valid
     ? `試算：朋友用掉定價 10 美元，實際扣款 ${fromMicro(paid)}，推薦人得 ${fromMicro(reward)}，你實收 ${
         fromMicro(paid - reward)} 美元（還沒扣上游成本，假設推薦人本月尚未領取）。`

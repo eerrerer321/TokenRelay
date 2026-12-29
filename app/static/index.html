@@ -277,16 +277,16 @@
         <div class="card d-none" id="order-card">
           <div class="field field-pay">
             <div class="head-row"><h2>訂單 #<span id="order-id"></span></h2><span class="badge" id="order-status"></span></div>
-            <div class="field-label">請轉「完全相同」的金額</div>
-            <div class="pay-amount">
+            <div class="field-label pay-info">請轉「完全相同」的金額</div>
+            <div class="pay-amount pay-info">
               <span class="field-num" id="order-amount"></span>
               <span class="pay-token" id="order-token"></span>
               <button class="btn btn-light btn-sm" type="button" data-copy-from="order-amount">複製金額</button>
             </div>
-            <div id="order-countdown-wrap">剩餘時間：<span class="fw-semibold" id="order-countdown"></span></div>
+            <div class="pay-info">剩餘時間：<span class="fw-semibold" id="order-countdown"></span></div>
           </div>
           <div class="card-body">
-            <div class="pay-grid">
+            <div class="pay-grid pay-info">
               <div class="pay-qr">
                 <img id="order-qr" class="img-fluid" alt="收款地址 QR code">
                 <div class="small text-body-secondary">QR code 只含收款地址，金額要自己輸入</div>
@@ -300,12 +300,13 @@
                 <dd><code id="order-contract"></code></dd>
               </dl>
             </div>
-            <div class="alert alert-danger small mt-3 mb-0">
+            <div class="alert alert-danger small mt-3 mb-0 pay-info">
               <strong>一定要確認：</strong>
               只能用上面標示的網路轉帳，用錯網路（例如 Ethereum、TRON）錢會不見；
               從交易所提領時，交易所會扣手續費，請確認「實際到帳」金額等於上面的數字，少一點點都對不上。
             </div>
-            <div class="alert alert-success mt-3 mb-0 d-none" id="order-paid">已收到付款，餘額已更新。</div>
+            <div class="alert alert-success mb-0 d-none" id="order-paid">已收到付款，餘額已更新。</div>
+            <div class="alert alert-secondary mb-0 d-none" id="order-closed" role="status"></div>
           </div>
         </div>
         <div id="order-empty">建立訂單後，付款資訊會顯示在這裡。</div>
@@ -454,7 +455,7 @@
             <dt>會建立的檔案</dt>
             <dd><code>%USERPROFILE%\.codex\relay.config.toml</code></dd>
             <dt>金鑰存在</dt>
-            <dd>環境變數 <code>RELAY_API_KEY</code></dd>
+            <dd>環境變數 <code>RELAY_CODEX_API_KEY</code></dd>
             <dt>原本的 GPT 登入</dt>
             <dd>不受影響，不會改到 <code>config.toml</code></dd>
             <dt>網頁搜尋</dt>
@@ -473,7 +474,7 @@
             <ol>
               <li>新建一個檔案：Windows 是 <code>%USERPROFILE%\.codex\relay.config.toml</code>，macOS／Linux 是 <code>~/.codex/relay.config.toml</code>。不用改原本的 <code>config.toml</code>。</li>
               <li>貼上下面這段並存檔。</li>
-              <li>以環境變數 <code>RELAY_API_KEY</code> 提供本站金鑰，在專案資料夾執行 <code>codex --profile relay</code>。</li>
+              <li>以環境變數 <code>RELAY_CODEX_API_KEY</code> 提供本站金鑰，在專案資料夾執行 <code>codex --profile relay</code>。</li>
             </ol>
             <button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="setup-codex" disabled>複製 TOML</button>
             <pre class="bg-body-tertiary" id="setup-codex"></pre>
@@ -738,6 +739,23 @@
     </div></form>
   </section>
 </main>
+
+<!-- 首次登入、還沒開兩步驟驗證時的提醒 -->
+<div class="modal fade" id="totp-remind-modal" tabindex="-1" aria-labelledby="totp-remind-title" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title h5" id="totp-remind-title">建議開啟兩步驟驗證（2FA）</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="關閉"></button>
+      </div>
+      <div class="modal-body">開啟後，就算密碼外洩，別人也登不進你的帳號。</div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-link" data-bs-dismiss="modal">稍後再說</button>
+        <button type="button" class="btn btn-primary" id="totp-remind-go">現在開啟</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- 開啟兩步驟驗證後的備用碼，只顯示一次 -->
 <div class="modal fade" id="recovery-modal" tabindex="-1" aria-labelledby="recovery-title" aria-hidden="true">

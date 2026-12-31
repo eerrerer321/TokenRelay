@@ -1,8 +1,7 @@
 """台幣轉帳回報：回報 → 核對 → 入帳只有一次；Telegram 只認站長本人。"""
 
 import asyncio
-from datetime import timedelta
-from decimal import Decimal
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -11,6 +10,7 @@ from pydantic import ValidationError
 from app import cli
 from app.bank_topups import BankTopUp
 from app.config import Settings
+from app.exchange_rate import TAIWAN
 from app.telegram_bot import TelegramApi, TelegramError, TopUpBot
 from tests.conftest import auth
 
@@ -37,7 +37,16 @@ class FakeTelegram:
 def enable_bank(h) -> None:
     s = h.app.state.settings
     s.bank_name, s.bank_account_number, s.bank_account_name = "測試銀行（000）", "0" * 12, "王小明"
-    s.bank_twd_per_usd = Decimal("32")
+    set_rate(h, "32")
+
+
+def set_rate(h, twd_per_usd: str | None, days_left: int = 5) -> None:
+    """換掉海關匯率的快取，測試不連外；None = 抓不到。"""
+    today = datetime.now(TAIWAN).date()
+    h.app.state.exchange_rate.next_fetch = float("inf")
+    h.app.state.exchange_rate.value = twd_per_usd and {
+        "usd_twd": twd_per_usd, "buy": twd_per_usd, "sell": twd_per_usd,
+        "start": (today - timedelta(days=5)).isoformat(), "end": (today + timedelta(days=days_left)).isoformat()}
 
 
 def local_admin(h) -> httpx.AsyncClient:
@@ -75,6 +84,29 @@ async def test_submit_does_not_credit_and_validates(h):
     assert (await submit(h, token, amount=400)).status_code == 201
     assert (await submit(h, token, amount=500)).status_code == 201
     assert (await submit(h, token, amount=600)).status_code == 400  # 待確認上限 3 筆
+
+
+async def test_credit_uses_the_displayed_customs_rate(h):
+    enable_bank(h)
+    set_rate(h, "33.045", days_left=0)  # 適用期間最後一天仍有效
+    token = await h.register_login()
+    opts = (await h.client.get("/api/bank-topups/options", headers=auth(token))).json()
+    shown = (await h.client.get("/api/exchange-rate", headers=auth(token))).json()["rate"]
+    assert opts["twd_per_usd"] == shown["usd_twd"] == "33.045"
+    assert (await submit(h, token, 1000)).json()["credit_usd"] == "30.261764"  # 無條件捨去
+
+
+@pytest.mark.parametrize("rate,days_left", [(None, 0), ("33.045", -1)], ids=["unavailable", "expired"])
+async def test_bank_transfer_pauses_without_a_valid_rate(h, rate, days_left):
+    enable_bank(h)
+    token = await h.register_login()
+    row = (await submit(h, token)).json()
+    set_rate(h, rate, days_left)
+    opts = (await h.client.get("/api/bank-topups/options", headers=auth(token))).json()
+    assert opts["enabled"] is False and "先不要匯款" in opts["message"] and "account_number" not in opts
+    r = await submit(h, token, 400)
+    assert r.status_code == 503 and "先不要匯款" in r.json()["detail"]
+    assert (await h.client.get("/api/bank-topups", headers=auth(token))).json() == [row]
 
 
 async def test_admin_approves_exactly_once(h):
@@ -165,7 +197,7 @@ async def test_notification_failure_keeps_the_request(h):
 
 @pytest.mark.parametrize("fields", [
     {"bank_account_number": "123"},
-    {"bank_name": "a", "bank_account_number": "1", "bank_account_name": "b"},
+    {"bank_name": "a", "bank_account_number": "1"},
     {"bank_min_twd": 500, "bank_max_twd": 100},
 ])
 def test_partial_bank_config_is_rejected(fields):
@@ -240,10 +272,10 @@ async def test_admin_and_telegram_race_uses_original_rate_once(h):
     bot = TopUpBot(fake, h.sm, BOSS, approve_max_twd=1000)
     h.app.state.topup_bot = bot
     token = await h.register_login()
-    h.app.state.settings.bank_twd_per_usd = Decimal("31")
+    set_rate(h, "31")
     topup = (await submit(h, token, 100)).json()
     assert topup["credit_usd"] == "3.225806"
-    h.app.state.settings.bank_twd_per_usd = Decimal("32")
+    set_rate(h, "32")
     async with local_admin(h) as admin:
         row = (await admin.get("/admin/api/bank-topups")).json()["pending"][0]
         reference = f"{row['id']}:{row['review_token']}"
@@ -276,15 +308,17 @@ async def test_bank_options_and_history_are_scoped_to_signed_in_user(h):
     enable_bank(h)
     alice = await h.register_login()
     opts = (await h.client.get("/api/bank-topups/options", headers=auth(alice))).json()
+    today = datetime.now(TAIWAN).date()
     assert opts == {
         "enabled": True, "bank_name": "測試銀行（000）", "account_number": "0" * 12,
         "account_name": "王小明", "twd_per_usd": "32", "min_twd": 100, "max_twd": 3000, "max_pending": 3,
+        "rate_start": (today - timedelta(days=5)).isoformat(), "rate_end": (today + timedelta(days=5)).isoformat(),
     }
     assert (await h.client.get("/api/bank-topups/options")).status_code == 401
     row = (await submit(h, alice, last5="00001")).json()
     bob = await h.register_login("bob@example.com")
     assert (await h.client.get("/api/bank-topups", headers=auth(bob))).json() == []
-    h.app.state.settings.bank_twd_per_usd = None
+    h.app.state.settings.bank_account_number = ""
     assert (await h.client.get("/api/bank-topups/options", headers=auth(alice))).json() == {"enabled": False}
     assert (await h.client.get("/api/bank-topups", headers=auth(alice))).json() == [row]
     assert "review_token" not in row and row["last5"] == "00001"

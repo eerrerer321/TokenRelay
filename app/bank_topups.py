@@ -1,6 +1,7 @@
 """台幣銀行轉帳儲值（人工確認）：使用者轉帳後回報金額與末五碼 → 站長核對網銀 → 按確認才入帳。
 
 回報內容只是使用者的說法，任何人都能亂填；錢有沒有進來一律以網銀為準。
+額度用海關每旬匯率（買入與賣出的平均）換算，回報當下鎖定；沒有有效匯率就暫停回報。
 入帳只有 decide() 一個入口（Telegram 按鈕與本機後台共用），同一筆最多入帳一次。
 """
 
@@ -25,6 +26,7 @@ router = APIRouter(prefix="/api/bank-topups", tags=["銀行轉帳儲值"])
 
 LEDGER_KIND = "deposit_bank"
 SIMILAR_WINDOW = timedelta(days=7)
+NO_RATE = "目前查不到有效匯率，銀行轉帳暫停，請先不要匯款"
 
 
 class BankTopUp(Base):
@@ -34,7 +36,7 @@ class BankTopUp(Base):
     review_token: Mapped[str] = mapped_column(String(32), unique=True, default=lambda: secrets.token_hex(16))
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     amount_twd: Mapped[int]
-    twd_per_usd: Mapped[str] = mapped_column(String(16))  # 回報當下的匯率；之後改設定不影響這一筆
+    twd_per_usd: Mapped[str] = mapped_column(String(16))  # 回報當下的匯率；之後匯率變動不影響這一筆
     credit_micro: Mapped[int] = mapped_column(BigInteger)
     last5: Mapped[str] = mapped_column(String(5))
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending / approved / rejected
@@ -63,7 +65,7 @@ def topup_out(t: BankTopUp) -> dict:
 
 
 async def create_topup(
-    sm: async_sessionmaker, settings: Settings, user_id: int, amount_twd: int, last5: str
+    sm: async_sessionmaker, settings: Settings, user_id: int, amount_twd: int, last5: str, twd_per_usd: Decimal
 ) -> BankTopUp:
     if not settings.bank_min_twd <= amount_twd <= settings.bank_max_twd:
         raise TopUpError(f"金額需介於 {settings.bank_min_twd} ~ {settings.bank_max_twd} 元")
@@ -78,8 +80,8 @@ async def create_topup(
         if len(pending) >= settings.bank_max_pending:
             raise TopUpError(f"還有 {len(pending)} 筆待確認，處理完才能再回報")
         topup = BankTopUp(
-            user_id=user_id, amount_twd=amount_twd, last5=last5, twd_per_usd=str(settings.bank_twd_per_usd),
-            credit_micro=twd_to_micro(amount_twd, settings.bank_twd_per_usd),
+            user_id=user_id, amount_twd=amount_twd, last5=last5, twd_per_usd=str(twd_per_usd),
+            credit_micro=twd_to_micro(amount_twd, twd_per_usd),
         )
         session.add(topup)
     return topup
@@ -135,8 +137,12 @@ async def options(request: Request, _user: User = Depends(current_user)):
     s: Settings = request.app.state.settings
     if not s.bank_enabled:
         return {"enabled": False}
+    rate = await request.app.state.exchange_rate.get_current()
+    if rate is None:
+        return {"enabled": False, "message": NO_RATE}
     return {"enabled": True, "bank_name": s.bank_name, "account_number": s.bank_account_number,
-            "account_name": s.bank_account_name, "twd_per_usd": str(s.bank_twd_per_usd),
+            "account_name": s.bank_account_name, "twd_per_usd": rate["usd_twd"],
+            "rate_start": rate["start"], "rate_end": rate["end"],
             "min_twd": s.bank_min_twd, "max_twd": s.bank_max_twd, "max_pending": s.bank_max_pending}
 
 
@@ -157,8 +163,13 @@ async def list_mine(request: Request, user: User = Depends(current_user)):
 @router.post("", status_code=201)
 async def create(body: TopUpIn, request: Request, background: BackgroundTasks, user: User = Depends(current_user)):
     settings = _require_enabled(request)
+    rate = await request.app.state.exchange_rate.get_current()
+    if rate is None:
+        raise HTTPException(503, NO_RATE)
     try:
-        topup = await create_topup(request.app.state.sessionmaker, settings, user.id, body.amount_twd, body.last5)
+        topup = await create_topup(
+            request.app.state.sessionmaker, settings, user.id, body.amount_twd, body.last5, Decimal(rate["usd_twd"])
+        )
     except TopUpError as exc:
         raise HTTPException(400, str(exc)) from None
     bot = request.app.state.topup_bot

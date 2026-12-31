@@ -1,4 +1,4 @@
-"""美元對新台幣的參考匯率（只給儲值頁顯示，不影響任何計費或入帳）。
+"""美元對新台幣的匯率：儲值頁顯示，台幣銀行轉帳也用買入與賣出的平均換算額度。
 
 來源：財政部關務署「每旬報關匯率」開放資料（https://data.gov.tw/dataset/6708），每月上、中、下旬各公布一次，
 不是即時匯率；下一旬的匯率會提早公布，所以顯示時要連適用期間一起寫。
@@ -8,7 +8,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import httpx
@@ -21,8 +21,9 @@ log = logging.getLogger("exchange_rate")
 router = APIRouter(prefix="/api", tags=["匯率"])
 
 SOURCE_URL = "https://portal.sw.nat.gov.tw/APGQ/GC331!downLoad?formBean.downLoadFile=CURRENT_JSON"
-REFRESH_SECONDS = 6 * 3600
+REFRESH_SECONDS = 3600  # 換旬時最多晚這麼久才拿到新匯率
 RETRY_SECONDS = 10 * 60  # 抓失敗後隔多久再試，避免每次開頁面都去等對方逾時
+TAIWAN = timezone(timedelta(hours=8))
 
 
 def _iso_date(value: str) -> str:
@@ -65,6 +66,13 @@ class ExchangeRate:
                     log.warning("抓不到海關匯率：%s", type(exc).__name__)
                     self.next_fetch = time.monotonic() + RETRY_SECONDS
             return self.value
+
+    async def get_current(self) -> dict | None:
+        """入帳用：抓不到或已過適用期間都回 None，不拿過期的匯率算錢。"""
+        rate = await self.get()
+        if rate is None or date.fromisoformat(rate["end"]) < datetime.now(TAIWAN).date():
+            return None
+        return rate
 
 
 @router.get("/exchange-rate")

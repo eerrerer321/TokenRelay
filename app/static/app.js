@@ -915,7 +915,11 @@ async function loadExchangeRate() {
   $("fx-value").textContent = rate.usd_twd;
   $("fx-buy").textContent = rate.buy;
   $("fx-sell").textContent = rate.sell;
-  $("fx-period").textContent = `${rate.start.replaceAll("-", "/")}～${rate.end.replaceAll("-", "/")}`;
+  $("fx-period").textContent = ratePeriod(rate.start, rate.end);
+}
+
+function ratePeriod(start, end) {
+  return `${start.replaceAll("-", "/")}～${end.replaceAll("-", "/")}`;
 }
 
 // ---- 銀行轉帳 ----
@@ -939,7 +943,7 @@ async function loadBank() {
     bankOptions = null;
   }
   const rows = bankOptions ? await api("/api/bank-topups") : [];
-  const visible = bankOptions?.enabled || rows.length > 0;
+  const visible = bankOptions?.enabled || bankOptions?.message || rows.length > 0;
   $("tab-btn-bank").parentElement.classList.toggle("d-none", !visible);
   if (!visible) return bootstrap.Tab.getOrCreateInstance($("tab-btn-crypto")).show();
   renderBankList(rows);
@@ -949,6 +953,7 @@ async function loadBank() {
   $("bank-account").textContent = bankOptions.account_number;
   $("bank-holder").textContent = bankOptions.account_name;
   $("bank-rate").textContent = bankOptions.twd_per_usd;
+  $("bank-rate-period").textContent = ratePeriod(bankOptions.rate_start, bankOptions.rate_end);
   const amount = $("bank-amount");
   amount.min = bankOptions.min_twd;
   amount.max = bankOptions.max_twd;
@@ -960,7 +965,7 @@ function renderBankPreview() {
   const twd = Number($("bank-amount").value);
   $("bank-preview").textContent = twd > 0
     ? `約入帳 ${(twd / Number(bankOptions.twd_per_usd)).toFixed(2)} 美元`
-    : `${bankOptions.min_twd} ~ ${bankOptions.max_twd} 元`;
+    : `${bankOptions.min_twd} ~ ${bankOptions.max_twd} 元，不含手續費`;
 }
 
 async function refreshBankList() {
@@ -973,10 +978,10 @@ function renderBankList(rows) {
     guarded(refreshMe);
   }
   bankPending = new Set(rows.filter((r) => r.status === "pending").map((r) => r.id));
-  const { enabled, min_twd, max_twd, max_pending } = bankOptions;
+  const { enabled, message, min_twd, max_twd, max_pending } = bankOptions;
   const full = bankPending.size >= max_pending;
   $("bank-payment").classList.toggle("d-none", !enabled || full);
-  const notice = !enabled ? "銀行轉帳已停用，仍可查詢紀錄。"
+  const notice = !enabled ? (message ? `${message}。` : "銀行轉帳已停用，仍可查詢紀錄。")
     : full ? `已達 ${max_pending} 筆待審上限，請等候審核，暫勿轉帳。`
     : `每筆新台幣 ${min_twd}～${max_twd} 元，最多 ${max_pending} 筆待審。若金額和轉出帳號末五碼都與待審紀錄相同，請等審核完成再轉帳。`;
   $("bank-notice").textContent = notice + " 若已付款但無法回報，請聯繫站長，勿重複匯款。";

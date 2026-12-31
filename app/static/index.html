@@ -260,8 +260,12 @@
                   <dt>帳號</dt>
                   <dd class="copy-line"><code id="bank-account"></code><button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="bank-account">複製</button></dd>
                   <dt>戶名</dt><dd id="bank-holder"></dd>
-                  <dt>匯率</dt><dd>1 美元額度 ＝ <span id="bank-rate"></span> 元</dd>
+                  <dt>匯率</dt>
+                  <dd>1 美元額度 ＝ <span id="bank-rate"></span> 元
+                    <div class="small text-body-secondary">財政部關務署每旬報關匯率（買入與賣出的平均），適用 <span id="bank-rate-period"></span>。送出回報時鎖定。</div>
+                  </dd>
                 </dl>
+                <p class="small mb-0"><strong>轉帳手續費由您自行負擔，不計入額度。</strong></p>
               </div>
             </div>
           </div>
@@ -272,7 +276,7 @@
                 <form id="bank-form">
                   <div class="row g-3 mb-3">
                     <div class="col-sm-6">
-                      <label class="form-label" for="bank-amount">轉帳金額（元）</label>
+                      <label class="form-label" for="bank-amount">實際轉入金額（元）</label>
                       <input class="form-control" id="bank-amount" name="amount_twd" type="number" step="1" required>
                       <div class="form-text" id="bank-preview"></div>
                     </div>
@@ -880,6 +884,6 @@
         integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"
         integrity="sha512-ZDSPMa/JM1D+7kdg2x3BsruQ6T/JpJo3jWDWkCZsP+5yVyp1KfESqLI+7RqB5k24F7p2cV7i2YHh/890y6P6Sw==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-<script src="/app.js?v=bank1"></script>
+<script src="/app.js?v=bank2"></script>
 </body>
 </html>

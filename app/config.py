@@ -275,11 +275,10 @@ class Settings(BaseModel):
     deposit_max_usd: int = 1000
     max_pending_deposits: int = 3
 
-    # ---- 台幣銀行轉帳儲值（人工確認）。四個欄位都填才啟用 ----
+    # ---- 台幣銀行轉帳儲值（人工確認）。三個欄位都填才啟用；匯率見 app/exchange_rate.py ----
     bank_name: str = ""  # 例：○○銀行（代碼 000）
     bank_account_number: str = ""
     bank_account_name: str = ""
-    bank_twd_per_usd: Decimal | None = Field(default=None, gt=0, max_digits=8)  # 1 美元額度賣幾元
     bank_min_twd: int = Field(default=100, gt=0)
     bank_max_twd: int = Field(default=3000, gt=0)
     bank_max_pending: int = Field(default=3, gt=0)
@@ -295,16 +294,16 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _check_bank(self) -> "Settings":
-        fields = (self.bank_name, self.bank_account_number, self.bank_account_name, self.bank_twd_per_usd)
+        fields = (self.bank_name, self.bank_account_number, self.bank_account_name)
         if any(fields) and not all(fields):
-            raise ValueError("[bank] name、account_number、account_name、twd_per_usd 要全部填（或全部留空）")
+            raise ValueError("[bank] name、account_number、account_name 要全部填（或全部留空）")
         if self.bank_min_twd > self.bank_max_twd:
             raise ValueError("[bank] min_twd 不能大於 max_twd")
         return self
 
     @property
     def bank_enabled(self) -> bool:
-        return bool(self.bank_account_number and self.bank_twd_per_usd)
+        return bool(self.bank_account_number)
 
     @field_validator("daily_upstream_limit_micro", mode="before")
     @classmethod
@@ -487,7 +486,6 @@ _SECTION_FIELDS = {
         "name": "bank_name",
         "account_number": "bank_account_number",
         "account_name": "bank_account_name",
-        "twd_per_usd": "bank_twd_per_usd",
         "min_twd": "bank_min_twd",
         "max_twd": "bank_max_twd",
         "max_pending": "bank_max_pending",

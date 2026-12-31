@@ -18,6 +18,7 @@ from app.billing import format_usd, usd_to_micro
 from app.chain import ChainWatcher
 from app.config import ConfigError, get_settings
 from app.db import SCHEMA_VERSION, create_tables, make_engine, make_sessionmaker
+from app.telegram_bot import TelegramApi, TelegramError
 from app.deposits import assign_transfer
 from app.instance_lock import instance_lock
 from app.models import ChainTransfer, DatabaseIdentity, User
@@ -106,12 +107,33 @@ async def cmd_poll_chain(_args, settings, sm):
     print(json.dumps(result, ensure_ascii=False) if result else "沒有新的已確認區塊")
 
 
+async def cmd_telegram_id(args, settings, _sm) -> None:
+    """列出傳訊息給 bot 的人，讓站長找到自己的 admin_id。"""
+    if not settings.telegram_bot_token:
+        raise SystemExit("config.ini 的 [telegram] bot_token 還沒填")
+    async with httpx.AsyncClient() as http:
+        try:
+            updates = await TelegramApi(settings.telegram_bot_token, http).call(
+                "getUpdates", timeout=0, allowed_updates=["message"])
+        except TelegramError as exc:
+            raise SystemExit(f"查詢失敗（網站正在跑的話請先停掉）：{exc}") from None
+    senders = {u["message"]["from"]["id"]: u["message"]["from"].get("first_name", "")
+               for u in updates if u.get("message", {}).get("from")}
+    if not senders:
+        raise SystemExit("還沒收到訊息：先用你的 Telegram 傳一則訊息給 bot，再執行一次")
+    for user_id, name in senders.items():
+        print(f"admin_id = {user_id}    （{name}）")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="AI 模型轉發站管理工具")
     sub = parser.add_subparsers(required=True)
 
     p = sub.add_parser("list-models", help="列出 config.ini 裡的模型與價格")
     p.set_defaults(func=cmd_list_models, needs_db=False)
+
+    p = sub.add_parser("telegram-id", help="找出自己的 Telegram 使用者 ID")
+    p.set_defaults(func=cmd_telegram_id, needs_db=False)
 
     p = sub.add_parser("bind-environment", help="核帳與備份後，將相容舊庫綁定到原鏈")
     p.add_argument("--chain", required=True)

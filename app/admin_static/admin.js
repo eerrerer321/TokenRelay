@@ -1003,10 +1003,63 @@ $("recon-next").addEventListener("click", () => {
 
 // ---------------------------------------------------------------- 分頁
 
-const LOADERS = { "#tab-overview": loadOverview, "#tab-revenue": loadRevenue, "#tab-models": openModels,
+// ---------------------------------------------------------------- 轉帳審核
+
+async function loadBankTopups() {
+  let data;
+  try {
+    data = await api("/admin/api/bank-topups");
+  } catch (err) {
+    // 靜態檔可能比後端先更新。舊版尚無轉帳審核 API。
+    if (err.status !== 404) throw err;
+    document.querySelector('[data-bs-target="#tab-bank"]').parentElement.classList.add("d-none");
+    return;
+  }
+  $("bank-badge").textContent = data.pending.length;
+  $("bank-badge").classList.toggle("d-none", !data.pending.length);
+  const rows = [...data.pending, ...data.recent];
+  const tbody = $("bank-topup-list");
+  if (!rows.length) return emptyRow(tbody, 8, "還沒有轉帳回報");
+  tbody.replaceChildren(...rows.map((r) => el("tr", {},
+    el("td", {}, r.id),
+    el("td", {}, r.email),
+    el("td", { class: "text-end font-monospace" }, r.amount_twd),
+    el("td", { class: "font-monospace" }, r.last5,
+      r.similar ? el("span", { class: "badge text-bg-danger ms-1" }, `另有 ${r.similar} 筆相同`) : null),
+    el("td", { class: "text-end font-monospace" }, trimPrice(r.credit_usd)),
+    el("td", { class: "small" }, fmtTime(r.created_at)),
+    el("td", {}, { pending: "待確認", approved: "已入帳", rejected: "已退回" }[r.status] || r.status),
+    el("td", { class: "text-end text-nowrap" }, r.status !== "pending" ? null : [
+      ["確認入帳", "approve", "btn-primary"], ["退回", "reject", "btn-outline-danger"],
+    ].reduce((box, [label, action, style]) => {
+      box.append(el("button", { class: `btn btn-sm ${style} ms-1`, type: "button",
+        onclick: (event) => decideTopup(r, action, label, event.target) }, label));
+      return box;
+    }, el("span"))),
+  )));
+}
+
+function decideTopup(row, action, label, button) {
+  const warning = action === "approve" && row.similar ? "另有相同金額與末五碼的回報，請核對此筆款項尚未入帳。\n" : "";
+  if (!confirm(`${warning}${label}：${row.email} NT$${row.amount_twd}（末五碼 ${row.last5}）？`)) return;
+  button.disabled = true;
+  guarded(async () => {
+    try {
+      await api(`/admin/api/bank-topups/${row.id}/${action}`, { method: "POST", body: { review_token: row.review_token } });
+      showAlert(`已${label} #${row.id}`, "success");
+    } finally {
+      await loadBankTopups();
+    }
+  });
+}
+
+$("bank-refresh")?.addEventListener("click", () => guarded(loadBankTopups));
+
+const LOADERS = { "#tab-overview": loadOverview, "#tab-bank": loadBankTopups, "#tab-revenue": loadRevenue, "#tab-models": openModels,
                   "#tab-referral": () => Promise.all([loadReferral(), loadInviters()]),
                   "#tab-users": loadUsers, "#tab-reconciliation": loadReconciliation };
 for (const button of document.querySelectorAll('[data-bs-toggle="tab"]')) {
   button.addEventListener("shown.bs.tab", () => guarded(LOADERS[button.dataset.bsTarget]));
 }
 guarded(loadOverview);
+if ($("bank-refresh")) guarded(loadBankTopups);  // 分頁上的待審數量

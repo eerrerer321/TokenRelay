@@ -25,6 +25,8 @@
                                  type="button" role="tab">邀請回饋</button></li>
     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-users"
                                  type="button" role="tab">使用者</button></li>
+    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-bank"
+                                 type="button" role="tab">轉帳審核 <span class="badge text-bg-warning d-none" id="bank-badge"></span></button></li>
     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-reconciliation"
                                  type="button" role="tab">異常對帳 <span class="badge text-bg-warning d-none" id="recon-badge"></span></button></li>
     </ul>
@@ -223,6 +225,18 @@
         <table class="table table-sm align-middle">
           <thead><tr><th>#</th><th>Email</th><th>推薦人</th><th class="text-end">餘額（美元）</th><th>註冊時間</th><th></th></tr></thead>
           <tbody id="user-list"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============================================================ 轉帳審核 -->
+    <section class="tab-pane fade" id="tab-bank" role="tabpanel">
+      <p class="small text-body-secondary">先到網銀確認錢真的進來，再按確認。回報內容是使用者自己填的。</p>
+      <button class="btn btn-sm btn-outline-secondary mb-3" type="button" id="bank-refresh">重新整理</button>
+      <div class="table-responsive">
+        <table class="table table-sm align-middle">
+          <thead><tr><th>#</th><th>Email</th><th class="text-end">金額（元）</th><th>末五碼</th><th class="text-end">美元額度</th><th>回報時間</th><th>狀態</th><th></th></tr></thead>
+          <tbody id="bank-topup-list"></tbody>
         </table>
       </div>
     </section>

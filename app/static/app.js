@@ -177,6 +177,7 @@ const LEDGER_KIND = {
   refund: "對帳退款",
   deposit: "儲值",
   deposit_manual: "人工入帳",
+  deposit_bank: "銀行轉帳儲值",
   adjust: "站長調整",
   referral: "邀請回饋",
   referral_reverse: "追回邀請回饋",
@@ -917,7 +918,106 @@ async function loadExchangeRate() {
   $("fx-period").textContent = `${rate.start.replaceAll("-", "/")}～${rate.end.replaceAll("-", "/")}`;
 }
 
+// ---- 銀行轉帳 ----
+
+const BANK_STATUS = {
+  pending: ["待確認", "warning"],
+  approved: ["已入帳", "success"],
+  rejected: ["已退回", "secondary"],
+};
+let bankOptions = null;
+let bankPending = new Set();
+let bankTimer = null;
+
+async function loadBank() {
+  $("bank-main")?.classList.add("d-none");
+  clearInterval(bankTimer);
+  try {
+    bankOptions = await api("/api/bank-topups/options");
+  } catch (err) {
+    if (err.status !== 404 || err.sessionExpired) throw err;
+    bankOptions = null;
+  }
+  const rows = bankOptions ? await api("/api/bank-topups") : [];
+  const visible = bankOptions?.enabled || rows.length > 0;
+  $("tab-btn-bank").parentElement.classList.toggle("d-none", !visible);
+  if (!visible) return bootstrap.Tab.getOrCreateInstance($("tab-btn-crypto")).show();
+  renderBankList(rows);
+  $("bank-main").classList.remove("d-none");
+  if (!bankOptions.enabled) return;
+  $("bank-name").textContent = bankOptions.bank_name;
+  $("bank-account").textContent = bankOptions.account_number;
+  $("bank-holder").textContent = bankOptions.account_name;
+  $("bank-rate").textContent = bankOptions.twd_per_usd;
+  const amount = $("bank-amount");
+  amount.min = bankOptions.min_twd;
+  amount.max = bankOptions.max_twd;
+  renderBankPreview();
+}
+
+function renderBankPreview() {
+  if (!bankOptions?.enabled) return;
+  const twd = Number($("bank-amount").value);
+  $("bank-preview").textContent = twd > 0
+    ? `約入帳 ${(twd / Number(bankOptions.twd_per_usd)).toFixed(2)} 美元`
+    : `${bankOptions.min_twd} ~ ${bankOptions.max_twd} 元`;
+}
+
+async function refreshBankList() {
+  renderBankList(await api("/api/bank-topups"));
+}
+
+function renderBankList(rows) {
+  if (rows.some((r) => r.status === "approved" && bankPending.has(r.id))) {
+    showAlert("轉帳已確認，額度已入帳", "success");
+    guarded(refreshMe);
+  }
+  bankPending = new Set(rows.filter((r) => r.status === "pending").map((r) => r.id));
+  const { enabled, min_twd, max_twd, max_pending } = bankOptions;
+  const full = bankPending.size >= max_pending;
+  $("bank-payment").classList.toggle("d-none", !enabled || full);
+  const notice = !enabled ? "銀行轉帳已停用，仍可查詢紀錄。"
+    : full ? `已達 ${max_pending} 筆待審上限，請等候審核，暫勿轉帳。`
+    : `每筆新台幣 ${min_twd}～${max_twd} 元，最多 ${max_pending} 筆待審。若金額和轉出帳號末五碼都與待審紀錄相同，請等審核完成再轉帳。`;
+  $("bank-notice").textContent = notice + " 若已付款但無法回報，請聯繫站長，勿重複匯款。";
+  clearInterval(bankTimer);
+  // 有待確認的才定期查；離開儲值頁就停
+  if (bankPending.size) {
+    bankTimer = setInterval(() => {
+      if (currentView() !== "deposit") return clearInterval(bankTimer);
+      guarded(refreshBankList);
+    }, POLL_MS);
+  }
+  const tbody = $("bank-list");
+  if (!rows.length) return emptyRow(tbody, 6, "還沒有轉帳回報");
+  tbody.replaceChildren(...rows.map((r) => el("tr", {},
+    el("td", { class: "d-none d-sm-table-cell" }, r.id),
+    el("td", { class: "text-end font-monospace" }, r.amount_twd),
+    el("td", { class: "font-monospace" }, r.last5),
+    el("td", { class: "text-end font-monospace" }, Number(r.credit_usd).toFixed(2)),
+    el("td", {}, statusBadge(BANK_STATUS, r.status)),
+    el("td", { class: "small" }, fmtTime(r.created_at)),
+  )));
+}
+
+$("bank-amount")?.addEventListener("input", renderBankPreview);
+$("bank-form")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  submitOnce(form, async () => {
+    await api("/api/bank-topups", {
+      method: "POST",
+      body: { amount_twd: Number(form.amount_twd.value), last5: form.last5.value },
+    });
+    form.reset();
+    renderBankPreview();
+    showAlert("已送出回報，等站長確認入帳", "success");
+    await refreshBankList();
+  });
+});
+
 async function loadDeposit() {
+  if ($("bank-payment")) guarded(loadBank);
   loadExchangeRate();
   if (!depositOptions) depositOptions = await api("/api/deposits/options");
   const opts = depositOptions;
@@ -1193,6 +1293,12 @@ function clearPrivateView() {
   $("recovery-codes").textContent = "";
   $("key-form").reset();
   $("deposit-form").reset();
+  $("bank-form")?.reset();
+  bankOptions = null;
+  $("bank-main")?.classList.add("d-none");
+  bankPending = new Set();
+  clearInterval(bankTimer);
+  for (const id of ["bank-name", "bank-account", "bank-holder", "bank-rate", "bank-preview"]) if ($(id)) $(id).textContent = "";
   setupRequest++;
   setupModels = [];
   $("setup-model").replaceChildren();

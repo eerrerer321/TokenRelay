@@ -13,6 +13,7 @@ import logging
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -22,6 +23,7 @@ from sqlalchemy import and_, case, func, select
 
 from app import config_edit, referrals
 from app.accounts import RESET_TTL, create_password_reset, iso_utc, referral_settings, remove_totp, reset_link, totp_enabled
+from app.bank_topups import BankTopUp, decide, similar_count, topup_out
 from app.billing import format_usd, usd_to_micro
 from app.chain import RpcError
 from app.config import _MODEL_KEYS, ConfigError, Settings
@@ -498,6 +500,40 @@ async def credit_user(user_id: int, body: CreditIn, request: Request):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
     return {"balance_usd": format_usd(balance), "operation_id": body.operation_id.strip()}
+
+
+# ---------------------------------------------------------------- 銀行轉帳審核
+
+
+@router.get("/api/bank-topups")
+async def list_bank_topups(request: Request):
+    """待確認的全部列出（舊的在前），另附最近 30 筆已處理的。"""
+    async with request.app.state.sessionmaker() as session:
+        base = select(BankTopUp, User.email).join(User, User.id == BankTopUp.user_id)
+        pending = (await session.execute(
+            base.where(BankTopUp.status == "pending").order_by(BankTopUp.id))).all()
+        done = (await session.execute(
+            base.where(BankTopUp.status != "pending").order_by(BankTopUp.decided_at.desc()).limit(30))).all()
+        return {
+            "pending": [{**topup_out(t), "email": email, "review_token": t.review_token, "similar": await similar_count(session, t)}
+                        for t, email in pending],
+            "recent": [{**topup_out(t), "email": email, "via": t.decided_via} for t, email in done],
+        }
+
+
+class BankReviewIn(BaseModel):
+    review_token: str
+
+
+@router.post("/api/bank-topups/{topup_id}/{action}")
+async def decide_bank_topup(topup_id: int, action: Literal["approve", "reject"], body: BankReviewIn, request: Request):
+    result = await decide(request.app.state.sessionmaker, topup_id, review_token=body.review_token,
+                          approve=action == "approve", via="admin")
+    if result is None:
+        raise HTTPException(404, "找不到這筆轉帳回報")
+    if not result.changed:
+        raise HTTPException(409, "這筆已經處理過了")
+    return topup_out(result.topup)
 
 
 # ---------------------------------------------------------------- 異常對帳

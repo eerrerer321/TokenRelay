@@ -56,7 +56,7 @@ def make_sessionmaker(engine: AsyncEngine, *, recovery_key: str | None = None) -
     return async_sessionmaker(engine, expire_on_commit=False, info={"recovery_key": recovery_key})
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # 啟動、離線升級和備份共用同一份版本清單。None 只代表尚未綁定環境的舊帳本。
 PROJECT_REQUIRED_TABLES = (
     "users", "web_sessions", "password_resets", "api_keys", "usage_logs", "ledger",
@@ -67,6 +67,7 @@ BOUND_TABLES = ("database_identity", "manual_adjustments", "usage_resolutions", 
 V2_NEW_TABLES = frozenset({"referral_codes", "referrals", "referral_commissions"})
 V3_NEW_TABLES = frozenset({"referral_terms", "referral_months"})
 V4_NEW_TABLES = frozenset({"user_totp", "totp_recovery_codes"})  # 兩步驟驗證
+V5_NEW_TABLES = frozenset({"bank_topups"})  # 台幣轉帳回報
 _V1_TABLES = frozenset(PROJECT_REQUIRED_TABLES + BOUND_TABLES)
 SCHEMA_TABLES = {
     None: frozenset(PROJECT_REQUIRED_TABLES),
@@ -74,6 +75,7 @@ SCHEMA_TABLES = {
     2: _V1_TABLES | V2_NEW_TABLES,
     3: _V1_TABLES | V2_NEW_TABLES | V3_NEW_TABLES,
     4: _V1_TABLES | V2_NEW_TABLES | V3_NEW_TABLES | V4_NEW_TABLES,
+    5: _V1_TABLES | V2_NEW_TABLES | V3_NEW_TABLES | V4_NEW_TABLES | V5_NEW_TABLES,
 }
 
 
@@ -151,7 +153,7 @@ def _check_schema(conn, chain: str, chain_id: int | None, adopt: bool) -> str:
 
 async def create_tables(engine: AsyncEngine, settings, *, adopt: bool = False) -> str:
     # CLI 與服務必須載入完全相同的表定義。
-    from app import deposits, models, reconciliation, settlement  # noqa: F401
+    from app import bank_topups, deposits, models, reconciliation, settlement  # noqa: F401
 
     async with engine.begin() as conn:
         return await conn.run_sync(_check_schema, settings.chain_name, settings.resolved_chain_id(), adopt)

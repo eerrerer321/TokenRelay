@@ -240,84 +240,144 @@
   <!-- ============================================================ 儲值 -->
   <section data-view="deposit" class="d-none">
     <h1>儲值</h1>
-    <div class="fx d-none" id="fx-rate">
-      <div>美元匯率（參考）：1 美元 ≈ <strong class="font-monospace"><span id="fx-value"></span></strong> 新台幣</div>
-      <div class="small text-body-secondary">
-        財政部關務署每旬報關匯率，買入 <span id="fx-buy"></span>、賣出 <span id="fx-sell"></span> 的平均，適用 <span id="fx-period"></span>。不是即時匯率。
-      </div>
-    </div>
-    <div class="alert alert-warning d-none" id="deposit-disabled">站長還沒開啟儲值功能。</div>
-    <div class="row g-4" id="deposit-main">
-      <div class="col-lg-5">
-        <div class="card tint">
-          <div class="card-body">
-            <h2>建立儲值訂單</h2>
-            <form id="deposit-form">
-              <div class="mb-3">
-                <label class="form-label" for="deposit-token">幣種</label>
-                <select class="form-select" id="deposit-token" name="token" required></select>
+    <ul class="nav nav-pills gap-2 mb-3" role="tablist">
+      <li class="nav-item"><button class="nav-link active" type="button" role="tab" id="tab-btn-bank"
+                                   data-bs-toggle="pill" data-bs-target="#pane-bank">銀行轉帳（台幣）</button></li>
+      <li class="nav-item"><button class="nav-link" type="button" role="tab" id="tab-btn-crypto"
+                                   data-bs-toggle="pill" data-bs-target="#pane-crypto">USDT／USDC</button></li>
+    </ul>
+    <div class="tab-content">
+    <div class="tab-pane show active" id="pane-bank" role="tabpanel">
+      <div class="d-none" id="bank-main">
+        <div class="alert alert-warning" id="bank-notice"></div>
+        <div class="row g-4 d-none" id="bank-payment">
+          <div class="col-lg-5">
+            <div class="card tint">
+              <div class="card-body">
+                <h2>1. 轉帳到這個帳戶</h2>
+                <dl class="facts">
+                  <dt>銀行</dt><dd id="bank-name"></dd>
+                  <dt>帳號</dt>
+                  <dd class="copy-line"><code id="bank-account"></code><button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="bank-account">複製</button></dd>
+                  <dt>戶名</dt><dd id="bank-holder"></dd>
+                  <dt>匯率</dt><dd>1 美元額度 ＝ <span id="bank-rate"></span> 元</dd>
+                </dl>
               </div>
-              <div class="mb-3">
-                <label class="form-label" for="deposit-amount">金額（整數美元）</label>
-                <input class="form-control" id="deposit-amount" name="amount_usd" type="number" step="1" required>
-                <div class="form-text" id="deposit-range"></div>
+            </div>
+          </div>
+          <div class="col-lg-7">
+            <div class="card">
+              <div class="card-body">
+                <h2>2. 轉完帳回報</h2>
+                <form id="bank-form">
+                  <div class="row g-3 mb-3">
+                    <div class="col-sm-6">
+                      <label class="form-label" for="bank-amount">轉帳金額（元）</label>
+                      <input class="form-control" id="bank-amount" name="amount_twd" type="number" step="1" required>
+                      <div class="form-text" id="bank-preview"></div>
+                    </div>
+                    <div class="col-sm-6">
+                      <label class="form-label" for="bank-last5">轉出帳號末五碼</label>
+                      <input class="form-control" id="bank-last5" name="last5" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" autocomplete="off" required>
+                    </div>
+                  </div>
+                  <button class="btn btn-primary w-100" type="submit">我已轉帳，送出回報</button>
+                </form>
+                <p class="small text-body-secondary mt-3 mb-0">站長核對入帳後才會加值，通常不是立即。請轉帳完成再回報。</p>
               </div>
-              <button class="btn btn-primary w-100" type="submit">建立訂單</button>
-            </form>
-            <hr>
-            <ul class="small text-body-secondary mb-0 ps-3">
-              <li>系統會給你一個帶 4 位小數尾數的金額（例如 10.0037），用尾數辨認是誰付的款。</li>
-              <li>1 USDT ＝ 1 USDC ＝ 1 美元額度。</li>
-              <li>轉帳後約 1 分鐘內自動入帳，不需要回報。</li>
-            </ul>
+            </div>
           </div>
         </div>
-      </div>
-      <div class="col-lg-7">
-        <div class="card d-none" id="order-card">
-          <div class="field field-pay">
-            <div class="head-row"><h2>訂單 #<span id="order-id"></span></h2><span class="badge" id="order-status"></span></div>
-            <div class="field-label pay-info">請轉「完全相同」的金額</div>
-            <div class="pay-amount pay-info">
-              <span class="field-num" id="order-amount"></span>
-              <span class="pay-token" id="order-token"></span>
-              <button class="btn btn-light btn-sm" type="button" data-copy-from="order-amount">複製金額</button>
-            </div>
-            <div class="pay-info">剩餘時間：<span class="fw-semibold" id="order-countdown"></span></div>
-          </div>
-          <div class="card-body">
-            <div class="pay-grid pay-info">
-              <div class="pay-qr">
-                <img id="order-qr" class="img-fluid" alt="收款地址 QR code">
-                <div class="small text-body-secondary">QR code 只含收款地址，金額要自己輸入</div>
-              </div>
-              <dl class="facts">
-                <dt>網路</dt>
-                <dd><span class="badge text-bg-warning" id="order-chain"></span></dd>
-                <dt>收款地址</dt>
-                <dd class="copy-line"><code id="order-address"></code><button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="order-address">複製</button></dd>
-                <dt>代幣合約</dt>
-                <dd><code id="order-contract"></code></dd>
-              </dl>
-            </div>
-            <div class="alert alert-danger small mt-3 mb-0 pay-info">
-              <strong>一定要確認：</strong>
-              只能用上面標示的網路轉帳，用錯網路（例如 Ethereum、TRON）錢會不見；
-              從交易所提領時，交易所會扣手續費，請確認「實際到帳」金額等於上面的數字，少一點點都對不上。
-            </div>
-            <div class="alert alert-success mb-0 d-none" id="order-paid">已收到付款，餘額已更新。</div>
-            <div class="alert alert-secondary mb-0 d-none" id="order-closed" role="status"></div>
-          </div>
+        <h2 class="mt-4">轉帳回報紀錄</h2>
+        <div class="table-responsive">
+          <table class="table table-sm align-middle">
+            <thead><tr><th class="d-none d-sm-table-cell">#</th><th class="text-end">金額（元）</th><th>末五碼</th><th class="text-end">美元額度</th><th>狀態</th><th>回報時間</th></tr></thead>
+            <tbody id="bank-list"></tbody>
+          </table>
         </div>
-        <div id="order-empty">建立訂單後，付款資訊會顯示在這裡。</div>
       </div>
     </div>
-    <h2>儲值紀錄</h2>
-    <div class="table-responsive">
-      <table class="table table-sm align-middle">
-        <thead><tr><th>#</th><th>幣種</th><th class="text-end">應付金額</th><th>狀態</th><th>期限</th><th></th></tr></thead>
-        <tbody id="deposit-list"></tbody>
-      </table>
+    <div class="tab-pane" id="pane-crypto" role="tabpanel">
+      <div class="fx d-none" id="fx-rate">
+        <div>美元匯率（參考）：1 美元 ≈ <strong class="font-monospace"><span id="fx-value"></span></strong> 新台幣</div>
+        <div class="small text-body-secondary">
+          財政部關務署每旬報關匯率，買入 <span id="fx-buy"></span>、賣出 <span id="fx-sell"></span> 的平均，適用 <span id="fx-period"></span>。不是即時匯率。
+        </div>
+      </div>
+      <div class="alert alert-warning d-none" id="deposit-disabled">站長還沒開啟 USDT／USDC 儲值。</div>
+      <div class="row g-4" id="deposit-main">
+        <div class="col-lg-5">
+          <div class="card tint">
+            <div class="card-body">
+              <h2>建立儲值訂單</h2>
+              <form id="deposit-form">
+                <div class="mb-3">
+                  <label class="form-label" for="deposit-token">幣種</label>
+                  <select class="form-select" id="deposit-token" name="token" required></select>
+                </div>
+                <div class="mb-3">
+                  <label class="form-label" for="deposit-amount">金額（整數美元）</label>
+                  <input class="form-control" id="deposit-amount" name="amount_usd" type="number" step="1" required>
+                  <div class="form-text" id="deposit-range"></div>
+                </div>
+                <button class="btn btn-primary w-100" type="submit">建立訂單</button>
+              </form>
+              <hr>
+              <ul class="small text-body-secondary mb-0 ps-3">
+                <li>系統會給你一個帶 4 位小數尾數的金額（例如 10.0037），用尾數辨認是誰付的款。</li>
+                <li>1 USDT ＝ 1 USDC ＝ 1 美元額度。</li>
+                <li>轉帳後約 1 分鐘內自動入帳，不需要回報。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <div class="col-lg-7">
+          <div class="card d-none" id="order-card">
+            <div class="field field-pay">
+              <div class="head-row"><h2>訂單 #<span id="order-id"></span></h2><span class="badge" id="order-status"></span></div>
+              <div class="field-label pay-info">請轉「完全相同」的金額</div>
+              <div class="pay-amount pay-info">
+                <span class="field-num" id="order-amount"></span>
+                <span class="pay-token" id="order-token"></span>
+                <button class="btn btn-light btn-sm" type="button" data-copy-from="order-amount">複製金額</button>
+              </div>
+              <div class="pay-info">剩餘時間：<span class="fw-semibold" id="order-countdown"></span></div>
+            </div>
+            <div class="card-body">
+              <div class="pay-grid pay-info">
+                <div class="pay-qr">
+                  <img id="order-qr" class="img-fluid" alt="收款地址 QR code">
+                  <div class="small text-body-secondary">QR code 只含收款地址，金額要自己輸入</div>
+                </div>
+                <dl class="facts">
+                  <dt>網路</dt>
+                  <dd><span class="badge text-bg-warning" id="order-chain"></span></dd>
+                  <dt>收款地址</dt>
+                  <dd class="copy-line"><code id="order-address"></code><button class="btn btn-outline-secondary btn-sm" type="button" data-copy-from="order-address">複製</button></dd>
+                  <dt>代幣合約</dt>
+                  <dd><code id="order-contract"></code></dd>
+                </dl>
+              </div>
+              <div class="alert alert-danger small mt-3 mb-0 pay-info">
+                <strong>一定要確認：</strong>
+                只能用上面標示的網路轉帳，用錯網路（例如 Ethereum、TRON）錢會不見；
+                從交易所提領時，交易所會扣手續費，請確認「實際到帳」金額等於上面的數字，少一點點都對不上。
+              </div>
+              <div class="alert alert-success mb-0 d-none" id="order-paid">已收到付款，餘額已更新。</div>
+              <div class="alert alert-secondary mb-0 d-none" id="order-closed" role="status"></div>
+            </div>
+          </div>
+          <div id="order-empty">建立訂單後，付款資訊會顯示在這裡。</div>
+        </div>
+      </div>
+      <h2>儲值紀錄</h2>
+      <div class="table-responsive">
+        <table class="table table-sm align-middle">
+          <thead><tr><th>#</th><th>幣種</th><th class="text-end">應付金額</th><th>狀態</th><th>期限</th><th></th></tr></thead>
+          <tbody id="deposit-list"></tbody>
+        </table>
+      </div>
+    </div>
     </div>
   </section>
 
@@ -820,6 +880,6 @@
         integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"
         integrity="sha512-ZDSPMa/JM1D+7kdg2x3BsruQ6T/JpJo3jWDWkCZsP+5yVyp1KfESqLI+7RqB5k24F7p2cV7i2YHh/890y6P6Sw==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-<script src="/app.js"></script>
+<script src="/app.js?v=bank1"></script>
 </body>
 </html>

@@ -150,7 +150,7 @@ async def _reset_postgres(app: FastAPI) -> None:
     async with app.state.sessionmaker.begin() as s:
         await s.execute(text(
             "TRUNCATE users, web_sessions, password_resets, user_totp, totp_recovery_codes, api_keys, usage_logs, ledger, "
-            "deposit_orders, chain_transfers, chain_cursors, manual_adjustments, usage_resolutions, "
+            "deposit_orders, chain_transfers, chain_cursors, bank_topups, manual_adjustments, usage_resolutions, "
             "deposit_order_targets, usage_references, usage_overages, daily_budget_reserves, "
             "referral_codes, referrals, referral_commissions, referral_terms, referral_months RESTART IDENTITY"
         ))

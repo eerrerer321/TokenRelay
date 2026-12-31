@@ -206,7 +206,7 @@ async def test_bound_database_rejects_other_network_before_serving(tmp_path):
             assert (await s.execute(select(User.balance_micro))).scalar_one() == 100
 
 
-@pytest.mark.parametrize("version, count", [(None, 9), (1, 16), (2, 19), (3, 21)])
+@pytest.mark.parametrize("version, count", [(None, 9), (1, 16), (2, 19), (3, 21), (4, 23)])
 async def test_migration_requires_matching_chain_and_preserves_ledger(tmp_path, monkeypatch, version, count):
     settings = Settings(database_url=f"sqlite+aiosqlite:///{(tmp_path / 'legacy.db').as_posix()}",
                         chain_name="test", chain_id=97)
@@ -215,7 +215,9 @@ async def test_migration_requires_matching_chain_and_preserves_ledger(tmp_path, 
     legacy = {"users", "ledger", "usage_logs", "api_keys", "chain_cursors", "chain_transfers",
               "deposit_orders", "web_sessions", "password_resets"}
     if version:
-        legacy = set(Base.metadata.tables) - {"user_totp", "totp_recovery_codes"}
+        legacy = set(Base.metadata.tables) - {"bank_topups"}
+        if version < 4:
+            legacy -= {"user_totp", "totp_recovery_codes"}
         if version < 3:
             legacy -= {"referral_terms", "referral_months"}
         if version == 1:
@@ -250,11 +252,11 @@ async def test_migration_requires_matching_chain_and_preserves_ledger(tmp_path, 
         assert key and (not version or key == "original-key")
         async with engine.begin() as conn:
             names = set(await conn.run_sync(lambda c: inspect(c).get_table_names()))
-            assert names == set(Base.metadata.tables) and len(names) == 23
+            assert names == set(Base.metadata.tables) and len(names) == 24
         async with sm() as s:
             identity = await s.get(DatabaseIdentity, 1)
             assert (identity.schema_version, identity.chain, identity.chain_id, identity.recovery_key) == (
-                4, "test", 97, key)
+                5, "test", 97, key)
             assert (await s.execute(select(User.balance_micro))).scalar_one() == 123
             assert (await s.execute(select(Ledger.amount_micro))).scalar_one() == 123
             assert (await s.execute(select(ChainCursor.last_head))).scalar_one() == 100
@@ -274,7 +276,8 @@ async def test_migration_requires_matching_chain_and_preserves_ledger(tmp_path, 
     (3, {"referral_terms"}, "referral_terms"),
     (3, set(), "版本混搭"),
     (4, {"totp_recovery_codes"}, "totp_recovery_codes"),
-    (5, set(), "版本不相容"),
+    (5, {"bank_topups"}, "bank_topups"),
+    (6, set(), "版本不相容"),
 ])
 async def test_bad_schema_cannot_be_repaired_by_bind(tmp_path, version, omitted, message):
     settings = Settings(database_url=f"sqlite+aiosqlite:///{(tmp_path / 'bad.db').as_posix()}")
@@ -303,7 +306,7 @@ async def test_migration_rolls_back_when_a_new_table_name_is_taken(tmp_path):
     settings = Settings(database_url=f"sqlite+aiosqlite:///{(tmp_path / 'blocked.db').as_posix()}")
     engine = make_engine(settings.database_url)
     sm = make_sessionmaker(engine)
-    tables = set(Base.metadata.tables) - {"referral_terms", "referral_months"} - {"user_totp", "totp_recovery_codes"}
+    tables = set(Base.metadata.tables) - {"referral_terms", "referral_months"} - {"user_totp", "totp_recovery_codes", "bank_topups"}
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all, tables=[Base.metadata.tables[t] for t in tables])
@@ -335,7 +338,7 @@ async def test_auto_upgrade_backs_up_then_upgrades_only_bound_old_ledgers(tmp_pa
     assert not db.exists() and "尚無帳本" in capsys.readouterr().out
 
     v1 = set(Base.metadata.tables) - {"referral_codes", "referrals", "referral_commissions",
-                                      "referral_terms", "referral_months"} - {"user_totp", "totp_recovery_codes"}
+                                      "referral_terms", "referral_months"} - {"user_totp", "totp_recovery_codes", "bank_topups"}
     engine = make_engine(settings.database_url)
     sm = make_sessionmaker(engine)
     try:
@@ -352,11 +355,11 @@ async def test_auto_upgrade_backs_up_then_upgrades_only_bound_old_ledgers(tmp_pa
             assert (await s.get(DatabaseIdentity, 1)).schema_version == 1
 
         await auto_upgrade()
-        assert "已升級到版本 4" in capsys.readouterr().out
+        assert "已升級到版本 5" in capsys.readouterr().out
         async with sm() as s:
-            assert (await s.get(DatabaseIdentity, 1)).schema_version == 4
+            assert (await s.get(DatabaseIdentity, 1)).schema_version == 5
         async with engine.begin() as conn:
-            assert len(await conn.run_sync(lambda c: inspect(c).get_table_names())) == 23
+            assert len(await conn.run_sync(lambda c: inspect(c).get_table_names())) == 24
         assert len(list(backups.glob("relay-*.db"))) == 2  # 每次升級前各備份一次
 
         await auto_upgrade()  # 已是最新：不再備份

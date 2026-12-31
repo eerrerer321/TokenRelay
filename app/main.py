@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from starlette.datastructures import MutableHeaders
 
-from app import accounts, admin, apis, deposits, exchange_rate, model_efforts, relay
+from app import accounts, admin, apis, bank_topups, deposits, exchange_rate, model_efforts, relay
 from app.billing import ConcurrencyLimiter, settle_abandoned_holds
 from app.chain import ChainWatcher
 from app.config import CONFIG_PATH, Settings, load_settings
@@ -25,6 +25,7 @@ from app.instance_lock import instance_lock
 from app.mailer import smtp_send
 from app.security import WEB_SECURITY_HEADERS, LoginGuard
 from app.settlement import database_key, recovery_dir
+from app.telegram_bot import TelegramApi, TopUpBot
 from app.upstream_keys import UpstreamKeyPool
 
 
@@ -219,14 +220,20 @@ def create_app(
         state.model_efforts = ModelEfforts(state.http)
         rpc_http = httpx.AsyncClient(transport=rpc_transport, timeout=20)
         state.watcher = ChainWatcher(settings, state.sessionmaker, rpc_http) if settings.chain_enabled else None
+        state.topup_bot = None
+        if settings.bank_enabled and settings.telegram_bot_token and settings.telegram_admin_id:
+            state.topup_bot = TopUpBot(TelegramApi(settings.telegram_bot_token, state.http), state.sessionmaker,
+                                       settings.telegram_admin_id, settings.telegram_approve_max_twd)
         task = asyncio.create_task(state.watcher.run_forever()) if state.watcher and start_watcher else None
+        bot_task = asyncio.create_task(state.topup_bot.run_forever()) if state.topup_bot and start_watcher else None
         try:
             yield
         finally:
-            if task:
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+            for background in (task, bot_task):
+                if background:
+                    background.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await background
             await state.http.aclose()
             await rpc_http.aclose()
 
@@ -241,6 +248,7 @@ def create_app(
     app.include_router(apis.router)
     app.include_router(accounts.router)
     app.include_router(deposits.router)
+    app.include_router(bank_topups.router)
     app.include_router(exchange_rate.router)
     app.include_router(model_efforts.router)
     app.include_router(admin.router)
